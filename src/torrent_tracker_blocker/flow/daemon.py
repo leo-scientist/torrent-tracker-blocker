@@ -8,7 +8,6 @@ Client addresses stay in memory unless log_flows is on: the stats file only
 has counters.
 """
 
-import errno
 import ipaddress
 import json
 import logging
@@ -31,7 +30,7 @@ from torrent_tracker_blocker.flow.classify import (
     is_known_protocol,
     parse_packet,
 )
-from torrent_tracker_blocker.flow.netlink import NF_REPEAT, NfQueue, Received, open_socket, remark
+from torrent_tracker_blocker.flow.netlink import NF_REPEAT, NfQueue, open_socket, remark
 from torrent_tracker_blocker.flow.peers import FLAG_TIME, PEER_WINDOW, PeerBehavior
 from torrent_tracker_blocker.flow.settings import FlowAnalysis
 from torrent_tracker_blocker.flow.state import FlowKey, FlowTable, flow_key
@@ -276,34 +275,31 @@ def _mark_bits(flow_analysis: FlowAnalysis, verdict: Verdict) -> int:
     return marks.seen
 
 
-def _receive(queue: NfQueue, stats: Stats) -> Received:
-    try:
-        return queue.receive()
-    except TimeoutError:
-        return Received()
-    except OSError as error:
-        if error.errno != errno.ENOBUFS:
-            raise
+def _count_overflow(stats: Stats) -> None:
+    stats.overflows += 1
 
-        stats.overflows += 1
-
-        if stats.overflows == 1:
-            logger.warning("The queue overflowed: the kernel let packets through unjudged; the stats file counts it")
-
-        return Received()
+    if stats.overflows == 1:
+        logger.warning("The queue overflowed: the kernel let packets through unjudged; the stats file counts it")
 
 
 def _serve_once(queue: NfQueue, analyzer: Analyzer, flow_analysis: FlowAnalysis) -> None:
-    received = _receive(queue, analyzer.stats)
+    received = queue.receive()
     now = time.monotonic()
+
+    if received.overflowed:
+        _count_overflow(analyzer.stats)
 
     for message in received.errors:
         analyzer.stats.errors += 1
         logger.warning("NFQUEUE %d: %s", queue.number, message)
 
+    answers: list[tuple[int, int, int]] = []
+
     for packet in received.packets:
         bits = _mark_bits(flow_analysis, analyzer.judge(packet.data, now))
-        queue.verdict(packet.packet_id, NF_REPEAT, remark(packet.mark, flow_analysis.mark_mask, bits))
+        answers.append((packet.packet_id, NF_REPEAT, remark(packet.mark, flow_analysis.mark_mask, bits)))
+
+    queue.verdicts(answers)
 
 
 def serve(queue: NfQueue, flow_analysis: FlowAnalysis, stop: threading.Event, stats_path: Path) -> Stats:

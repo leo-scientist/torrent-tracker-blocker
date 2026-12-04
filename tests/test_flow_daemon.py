@@ -2,6 +2,7 @@ import errno
 import json
 import logging
 import signal
+import socket
 import threading
 from dataclasses import asdict
 from pathlib import Path
@@ -25,33 +26,40 @@ TLS = build_flow("tls-clienthello-curl.flow", client_port=40000)
 
 
 class FakeQueue:
-    """Hands out the given receives, then sets the stop event; records the verdicts."""
+    """Hands out the given receives, then sets the stop event; records the verdicts, and how they were sent."""
 
     number = 6881
 
-    def __init__(self, stop: threading.Event, *receives: list[bytes] | Exception) -> None:
+    def __init__(self, stop: threading.Event, *receives: list[bytes] | Received | Exception) -> None:
         self.stop = stop
         self.receives = list(receives)
-        self.verdicts: list[tuple[int, int, int]] = []
+        self.answered: list[tuple[int, int, int]] = []
+        self.sends: list[int] = []
         self.packet_ids = iter(range(1, 1000))
 
     def receive(self) -> Received:
         if not self.receives:
             self.stop.set()
-            raise TimeoutError
+            return Received()
 
         answer = self.receives.pop(0)
 
         if isinstance(answer, Exception):
             raise answer
 
+        if isinstance(answer, Received):
+            return answer
+
         return Received(tuple(Packet(next(self.packet_ids), 2, FOREIGN, data) for data in answer))
 
-    def verdict(self, packet_id: int, verdict: int, mark: int) -> None:
-        self.verdicts.append((packet_id, verdict, mark))
+    def verdicts(self, answers: list[tuple[int, int, int]]) -> None:
+        self.answered.extend(answers)
+        self.sends.append(len(answers))
 
 
-def run_queue(tmp_path: Path, *receives: list[bytes] | Exception, flow: FlowAnalysis = FLOW_ANALYSIS) -> FakeQueue:
+def run_queue(
+    tmp_path: Path, *receives: list[bytes] | Received | Exception, flow: FlowAnalysis = FLOW_ANALYSIS
+) -> FakeQueue:
     stop = threading.Event()
     queue = FakeQueue(stop, *receives)
     serve(queue, flow, stop, tmp_path / "stats.json")  # type: ignore[arg-type]
@@ -121,7 +129,7 @@ def test_a_packet_that_breaks_the_analysis_goes_through_and_is_counted(
 def test_every_packet_goes_back_with_repeat_and_keeps_the_marks_of_others(tmp_path: Path) -> None:
     queue = run_queue(tmp_path, MSE[:2], MSE[2:] + TLS, [b"not a packet"])
 
-    assert queue.verdicts == [
+    assert queue.answered == [
         (1, NF_REPEAT, FOREIGN | SEEN),
         (2, NF_REPEAT, FOREIGN | SEEN),
         (3, NF_REPEAT, FOREIGN | SEEN | DECIDED | BITTORRENT),
@@ -130,6 +138,8 @@ def test_every_packet_goes_back_with_repeat_and_keeps_the_marks_of_others(tmp_pa
         (6, NF_REPEAT, FOREIGN | SEEN),
         (7, NF_REPEAT, FOREIGN | SEEN),
     ]
+    # One send per receive.
+    assert queue.sends == [2, 4, 1, 0]
     assert read_stats(tmp_path) == {
         "packets": 7,
         "flows_clean": 1,
@@ -149,18 +159,19 @@ def test_the_marks_follow_the_mark_mask(tmp_path: Path) -> None:
     flow = FlowAnalysis(scope=Scope.ALL, encrypted_handshakes=True, mark_mask=0x00F0_0100)
     queue = run_queue(tmp_path, [build(read_payload("dht-query-libtorrent.bin"), UDP)], flow=flow)
 
-    assert queue.verdicts == [(1, NF_REPEAT, (FOREIGN & ~0x00F00100) | 0x00300100)]
+    assert queue.answered == [(1, NF_REPEAT, (FOREIGN & ~0x00F00100) | 0x00300100)]
 
 
 def test_overflows_and_kernel_errors_are_counted_and_the_daemon_goes_on(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
-    overflow = OSError(errno.ENOBUFS, "No buffer space available")
+    overflow = Received(overflowed=True)
+    refused = Received(errors=("the kernel refused a verdict: No such file or directory",))
 
-    queue = run_queue(tmp_path, overflow, TimeoutError(), overflow, TLS[:1])
+    queue = run_queue(tmp_path, overflow, Received(), overflow, refused, TLS[:1])
 
-    assert queue.verdicts == [(1, NF_REPEAT, FOREIGN | SEEN | DECIDED)]
-    assert read_stats(tmp_path)["overflows"] == 2
+    assert queue.answered == [(1, NF_REPEAT, FOREIGN | SEEN | DECIDED)]
+    assert (read_stats(tmp_path)["overflows"], read_stats(tmp_path)["errors"]) == (2, 1)
     assert caplog.text.count("overflowed") == 1
 
 
@@ -200,7 +211,10 @@ class SignallingSocket:
         self.sent.append(data)
         return len(data)
 
-    def recv(self, size: int, /) -> bytes:
+    def recv(self, size: int, flags: int = 0, /) -> bytes:
+        if flags & socket.MSG_DONTWAIT:
+            raise BlockingIOError(errno.EAGAIN, "Resource temporarily unavailable")
+
         self.receives += 1
         sequence = int.from_bytes(self.sent[-1][8:12], "little")
 

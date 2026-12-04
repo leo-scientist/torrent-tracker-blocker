@@ -108,6 +108,17 @@ with socket.socket(socket.AF_INET6 if ":" in addresses[0] else socket.AF_INET, s
     for address in addresses:
         sock.sendto(payload, (address, port))
 """
+# More datagrams than the kernel queues by default (1024), sent faster than the daemon judges them.
+BURST = 4000
+FIRST_BURST_PORT = 1024
+# Sends one datagram to each of many ports of an address, from one socket: a connection of its own each.
+SEND_BURST = """
+import socket, sys
+payload, address, first_port, count = bytes.fromhex(sys.argv[1]), sys.argv[2], int(sys.argv[3]), int(sys.argv[4])
+with socket.socket(socket.AF_INET6 if ":" in address else socket.AF_INET, socket.SOCK_DGRAM) as sock:
+    for port in range(first_port, first_port + count):
+        sock.sendto(payload, (address, port))
+"""
 
 Stop = Callable[[], dict[str, int]]
 
@@ -180,9 +191,15 @@ def config_text(flow_analysis: FlowAnalysis) -> str:
     return "[flow_analysis]\n" + "\n".join(lines) + "\n"
 
 
-def queue_is_bound() -> bool:
+def queue_lengths() -> list[int]:
+    """How many packets wait for a verdict in our queue: one number while a daemon has it, none otherwise."""
     lines = Path("/proc/net/netfilter/nfnetlink_queue").read_text().splitlines()
-    return any(line.split()[:1] == [str(QUEUE)] for line in lines)
+    # Queue number, port id, packets waiting, and more.
+    return [int(fields[2]) for fields in map(str.split, lines) if fields[:1] == [str(QUEUE)]]
+
+
+def queue_is_bound() -> bool:
+    return bool(queue_lengths())
 
 
 @pytest.fixture
@@ -414,3 +431,23 @@ def test_peer_behavior_takes_the_unknown_connections_of_a_busy_client_for_bittor
     assert (stats["clients_flagged"], stats["bittorrent_by_peer_behavior"], stats["flows_clean"]) == (1, 2, 1)
     assert stats["errors"] == 0
     assert (dropped(ip_version) > 0) is (flow_analysis.mode is Mode.DROP)
+
+
+@pytest.mark.parametrize("ip_version", IP_VERSIONS)
+def test_a_burst_longer_than_the_default_queue_is_judged_whole(
+    topology: None, rules: None, analyzer: Stop, ip_version: int
+) -> None:
+    server = NETWORKS[ip_version]["server"][0]
+    sender = [sys.executable, "-c", SEND_BURST, UNKNOWN.hex(), server, str(FIRST_BURST_PORT), str(BURST)]
+    run(*in_namespace("client", *sender))
+    deadline = time.monotonic() + SECONDS
+
+    # Stopping the daemon drops the packets still waiting.
+    while queue_lengths() != [0]:
+        assert time.monotonic() < deadline, "the daemon did not catch up"
+        time.sleep(0.05)
+
+    stats = analyzer()
+
+    assert counters(ip_version)["queued"] == BURST
+    assert (stats["packets"], stats["overflows"], stats["errors"]) == (BURST, 0, 0)

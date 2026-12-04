@@ -501,18 +501,20 @@ number of new connections per second, not with the bandwidth. Measured on
 an Apple M3 Pro laptop, in a Linux virtual machine (OrbStack), with Python
 3.14:
 
-- The daemon keeps up with about 80,000 queued packets per second, or
-  65,000 with `peer_behavior` when every connection is counted: at 2 to 4
-  packets per connection, about 15,000 to 40,000 new connections per
+- The daemon keeps up with about 100,000 queued packets per second, or
+  80,000 with `peer_behavior` when every connection is counted: at 2 to 4
+  packets per connection, about 20,000 to 50,000 new connections per
   second.
 - While it keeps up, it adds about 35 to 50 µs to each queued packet.
 - The analysis alone, without the kernel round trip, handles about
   280,000 to 300,000 packets per second.
 
-Beyond that the queue fills up and the kernel lets the rest through
-unjudged: at 160,000 new connections per second, about half of them went
-through uninspected. A server CPU or another Python version gives other
-numbers; take these as an order of magnitude.
+A burst above that waits in the queue, which holds up to 8,192 packets
+(the kernel's default is 1,024), about a tenth of a second of the daemon's
+work. Under a load that stays above it, the queue fills up and the kernel
+lets the rest through unjudged: at 160,000 new connections per second, a
+third to a half of them went through uninspected. A server CPU or another
+Python version gives other numbers; take these as an order of magnitude.
 
 ### Privacy
 
@@ -540,9 +542,11 @@ client. It writes only counters, every 5 seconds and when it stops, to
 `flows_undecided` counts the connections that sent payload but stopped
 before a verdict, `errors` the packets that went through unjudged, and
 `overflows` the times the daemon's socket overflowed, so that the kernel let
-packets through unjudged. The packets that the kernel lets through because
-the queue itself is full are counted nowhere: in the measurement above the
-daemon fell behind without a single overflow. While the daemon has been
+packets through unjudged. The socket has room for a full queue, whatever
+`net.core.rmem_max` says, so overflows should be rare. The packets that the
+kernel lets through because the queue itself is full are counted nowhere,
+not even by the kernel: in the measurement above the daemon fell behind
+without a single overflow. While the daemon has been
 running since the rules were installed, the queued packets that `status`
 shows minus the judged ones are what went through unjudged. The
 `bittorrent_by_` counters split `flows_bittorrent` by what gave the

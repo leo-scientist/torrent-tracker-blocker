@@ -10,6 +10,8 @@ from packets import ERROR, IP_PACKET, NETLINK_PACKET, QUEUE, ack, message, packe
 from torrent_tracker_blocker.flow import netlink
 from torrent_tracker_blocker.flow.netlink import (
     NF_REPEAT,
+    QUEUE_MAXLEN,
+    RECEIVE_BATCH,
     NetlinkError,
     NfQueue,
     Packet,
@@ -25,17 +27,24 @@ VERDICT = (3 << 8) | 1
 
 
 class FakeSocket:
-    """Records what is sent; each receive returns the next answer, or raises it."""
+    """Records what is sent; each receive returns the next answer, or raises it, and once none is left
+    raises BlockingIOError, as the kernel does when nothing is waiting."""
 
     def __init__(self, *answers: bytes | Exception) -> None:
         self.sent: list[bytes] = []
         self.answers = list(answers)
+        self.flags: list[int] = []
 
     def send(self, data: bytes, /) -> int:
         self.sent.append(data)
         return len(data)
 
-    def recv(self, size: int, /) -> bytes:
+    def recv(self, size: int, flags: int = 0, /) -> bytes:
+        self.flags.append(flags)
+
+        if not self.answers:
+            raise BlockingIOError(errno.EAGAIN, "Resource temporarily unavailable")
+
         answer = self.answers.pop(0)
 
         if isinstance(answer, Exception):
@@ -53,7 +62,7 @@ def sent_message(data: bytes) -> tuple[int, int, int, dict[int, bytes]]:
     return kind, flags, queue, attributes(data[20:])
 
 
-def test_bind_asks_for_packets_and_fail_open_in_one_acknowledged_message() -> None:
+def test_bind_asks_for_packets_a_long_queue_and_fail_open_in_one_acknowledged_message() -> None:
     sock = FakeSocket(ack(1))
 
     NfQueue(sock, QUEUE).bind(728)
@@ -64,6 +73,7 @@ def test_bind_asks_for_packets_and_fail_open_in_one_acknowledged_message() -> No
     assert found == {
         1: bytes([1, 0, 0, 0]),
         2: struct.pack("!IB", 728, 2),
+        3: struct.pack("!I", QUEUE_MAXLEN),
         4: struct.pack("!I", 1),
         5: struct.pack("!I", 1),
     }
@@ -161,24 +171,94 @@ def test_a_buffer_that_cannot_be_split_into_messages_is_an_error(data: bytes) ->
     assert len(received.errors) == 1
 
 
-def test_receive_passes_timeouts_and_overflows_on() -> None:
-    queue = NfQueue(FakeSocket(TimeoutError(), OSError(errno.ENOBUFS, "No buffer space available")), QUEUE)
+def test_receive_waits_for_the_first_packet_only_and_takes_those_already_waiting() -> None:
+    sock = FakeSocket(packet_message(1), packet_message(2), packet_message(3))
 
-    with pytest.raises(TimeoutError):
-        queue.receive()
-    with pytest.raises(OSError, match="No buffer space"):
-        queue.receive()
+    received = NfQueue(sock, QUEUE).receive()
+
+    assert [packet.packet_id for packet in received.packets] == [1, 2, 3]
+    assert sock.flags == [0] + [socket.MSG_DONTWAIT] * 3
 
 
-def test_a_verdict_carries_the_packet_id_and_the_new_mark() -> None:
+def test_receive_takes_at_most_a_batch() -> None:
+    sock = FakeSocket(*(packet_message(packet_id) for packet_id in range(RECEIVE_BATCH + 5)))
+    queue = NfQueue(sock, QUEUE)
+
+    assert len(queue.receive().packets) == RECEIVE_BATCH
+    assert len(queue.receive().packets) == 5
+
+
+def test_a_receive_without_packets_is_empty() -> None:
+    assert NfQueue(FakeSocket(), QUEUE).receive() == Received()
+
+
+def test_an_overflow_is_reported_and_the_packets_before_it_are_kept() -> None:
+    overflow = OSError(errno.ENOBUFS, "No buffer space available")
+    queue = NfQueue(FakeSocket(overflow, packet_message(1), overflow, packet_message(2)), QUEUE)
+
+    assert queue.receive() == Received(overflowed=True)
+    assert queue.receive() == Received((Packet(1, 2, 0, IP_PACKET),), overflowed=True)
+    assert queue.receive() == Received((Packet(2, 2, 0, IP_PACKET),))
+
+
+def test_other_receive_errors_are_raised() -> None:
+    with pytest.raises(OSError, match="Bad file descriptor"):
+        NfQueue(FakeSocket(OSError(errno.EBADF, "Bad file descriptor")), QUEUE).receive()
+
+
+def test_the_verdicts_of_a_batch_go_in_one_send_each_with_its_own_id_and_mark() -> None:
     sock = FakeSocket()
+    answers = [(0xDEADBEEF, NF_REPEAT, 0x81000001), (7, NF_REPEAT, 0), (8, NF_REPEAT, 0xFFFFFFFF)]
 
-    NfQueue(sock, QUEUE).verdict(0xDEADBEEF, NF_REPEAT, 0x81000001)
+    NfQueue(sock, QUEUE).verdicts(answers)
 
     [request] = sock.sent
-    kind, flags, queue, found = sent_message(request)
-    assert (kind, flags, queue) == (VERDICT, 1, QUEUE)
-    assert found == {2: struct.pack("!II", 4, 0xDEADBEEF), 3: struct.pack("!I", 0x81000001)}
+    offset = 0
+
+    for packet_id, verdict, mark in answers:
+        # Each message starts at a multiple of 4 bytes.
+        length = struct.unpack_from("=I", request, offset)[0]
+        assert offset % 4 == 0 and length % 4 == 0
+        kind, flags, queue, found = sent_message(request[offset : offset + length])
+        assert (kind, flags, queue) == (VERDICT, 1, QUEUE)
+        assert found == {2: struct.pack("!II", verdict, packet_id), 3: struct.pack("!I", mark)}
+        offset += length
+
+    assert offset == len(request)
+    assert [sequence for _kind, sequence, _body in messages(request)] == [1, 2, 3]
+
+
+def test_no_verdicts_send_nothing() -> None:
+    sock = FakeSocket()
+
+    NfQueue(sock, QUEUE).verdicts([])
+
+    assert sock.sent == []
+
+
+class BufferSocket:
+    """Records the receive buffer options set; refuses SO_RCVBUFFORCE unless allowed."""
+
+    def __init__(self, may_force: bool) -> None:
+        self.may_force = may_force
+        self.options: list[tuple[int, int]] = []
+
+    def setsockopt(self, level: int, option: int, value: int) -> None:
+        if option == netlink.SO_RCVBUFFORCE and not self.may_force:
+            raise PermissionError(errno.EPERM, "Operation not permitted")
+
+        self.options.append((option, value))
+
+
+@pytest.mark.parametrize(("may_force", "option"), [(True, netlink.SO_RCVBUFFORCE), (False, socket.SO_RCVBUF)])
+def test_the_receive_buffer_holds_a_full_queue_beyond_rmem_max_when_allowed(may_force: bool, option: int) -> None:
+    sock = BufferSocket(may_force)
+
+    netlink._set_receive_buffer(sock)  # type: ignore[arg-type]
+
+    assert sock.options == [(option, netlink.SOCKET_BUFFER)]
+    # The kernel doubles the value.
+    assert 2 * netlink.SOCKET_BUFFER >= QUEUE_MAXLEN * netlink.MESSAGE_TRUESIZE
 
 
 @pytest.mark.parametrize(
