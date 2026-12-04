@@ -36,7 +36,7 @@ def test_flows_differ_by_protocol_and_port() -> None:
 
 
 def test_the_table_keeps_the_latest_value_of_each_flow() -> None:
-    table: FlowTable[str] = FlowTable()
+    table: FlowTable[FlowKey, str] = FlowTable()
 
     assert table.get(KEYS[0]) is None
     assert table.put(KEYS[0], "first", 1.0) == []
@@ -46,7 +46,7 @@ def test_the_table_keeps_the_latest_value_of_each_flow() -> None:
 
 
 def test_a_full_table_drops_the_flow_seen_least_recently() -> None:
-    table: FlowTable[int] = FlowTable(max_flows=3)
+    table: FlowTable[FlowKey, int] = FlowTable(max_flows=3)
 
     for index in range(3):
         table.put(KEYS[index], index, float(index))
@@ -60,7 +60,7 @@ def test_a_full_table_drops_the_flow_seen_least_recently() -> None:
 
 
 def test_the_table_never_grows_beyond_its_bound() -> None:
-    table: FlowTable[int] = FlowTable(max_flows=4)
+    table: FlowTable[FlowKey, int] = FlowTable(max_flows=4)
     evicted = [value for index, key in enumerate(KEYS) for value in table.put(key, index, float(index))]
 
     assert evicted == list(range(6))
@@ -68,7 +68,7 @@ def test_the_table_never_grows_beyond_its_bound() -> None:
 
 
 def test_quiet_flows_expire() -> None:
-    table: FlowTable[str] = FlowTable(ttl=10.0)
+    table: FlowTable[FlowKey, str] = FlowTable(ttl=10.0)
     table.put(KEYS[0], "old", 0.0)
     table.put(KEYS[1], "older but seen again", 1.0)
     table.put(KEYS[2], "new", 5.0)

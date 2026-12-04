@@ -7,7 +7,7 @@ import pytest
 
 from torrent_tracker_blocker import firewall
 from torrent_tracker_blocker.firewall import build_apply_script, build_remove_script, parse_status
-from torrent_tracker_blocker.flow.settings import NO_FLOW_ANALYSIS, FlowAnalysis
+from torrent_tracker_blocker.flow.settings import NO_FLOW_ANALYSIS, FlowAnalysis, Mode
 from torrent_tracker_blocker.measures import Measures, Scope
 from torrent_tracker_blocker.names import TrackerName
 from torrent_tracker_blocker.rules import TrackerRule
@@ -18,7 +18,14 @@ CLEAN = "-P INPUT ACCEPT\n-P FORWARD ACCEPT\n-P OUTPUT ACCEPT\n"
 CLEAN_MANGLE = "-P PREROUTING ACCEPT\n-P INPUT ACCEPT\n-P FORWARD ACCEPT\n-P OUTPUT ACCEPT\n-P POSTROUTING ACCEPT\n"
 FORWARD = FlowAnalysis(Scope.FORWARD, encrypted_handshakes=True)
 ALL = FlowAnalysis(Scope.ALL, encrypted_handshakes=True, queue=7, mark_mask=0x00000700)
+FORWARD_DROP = FlowAnalysis(Scope.FORWARD, Mode.DROP, encrypted_handshakes=True)
+ALL_DROP = FlowAnalysis(Scope.ALL, Mode.DROP, peer_behavior=True, peer_threshold=50, queue=7, mark_mask=0x00000700)
 EVERY_MEASURE = Measures(Scope.ALL, Scope.ALL, 100, Scope.ALL, Scope.ALL)
+DROP_RULES = """\
+-A {chain} -p tcp -m connmark --mark {bits} -m comment --comment "tracker-blocker:flow_analysis" \
+-j REJECT --reject-with tcp-reset
+-A {chain} -m connmark --mark {bits} -m comment --comment "tracker-blocker:flow_analysis" -j DROP
+"""
 FLOW_RULES = """\
 -A {chain} -m connmark --mark 0x{decided:x}/0x{decided:x} -m comment --comment "tracker-blocker:flow_analysis" -j RETURN
 -A {chain} -m mark --mark 0x{seen_decided:x}/0x{seen_decided:x} -m comment --comment "tracker-blocker:flow_analysis" \
@@ -100,6 +107,73 @@ def test_flow_analysis_composes_with_every_other_measure(flow_analysis: FlowAnal
     assert filter_table == without_flow
     assert mangle.startswith("*mangle\n")
     assert "tracker-blocker:flow_analysis" not in filter_table
+
+
+def drop_rules(chain: str, bits: str) -> str:
+    return DROP_RULES.format(chain=chain, bits=bits)
+
+
+def test_drop_mode_on_forwarded_traffic_adds_the_drops_to_the_filter_table() -> None:
+    script = build_apply_script(CLEAN, "vpn", RULES, flow_analysis=FORWARD_DROP, current_mangle_rules=CLEAN_MANGLE)
+    observe = build_apply_script(CLEAN, "vpn", RULES, flow_analysis=FORWARD, current_mangle_rules=CLEAN_MANGLE)
+    jumps = "-I INPUT 1 -j vpn-input\n"
+
+    # The mangle table is the same in both modes.
+    assert script == observe.replace(jumps, drop_rules("vpn-forward", "0x6000000/0x6000000") + jumps)
+
+
+def test_drop_mode_on_all_traffic_adds_the_drops_to_every_chain() -> None:
+    script = build_apply_script(CLEAN, "vpn", RULES, flow_analysis=ALL_DROP, current_mangle_rules=CLEAN_MANGLE)
+    mangle, filter_table = script.split("COMMIT\n", 1)
+    without_flow = build_apply_script(CLEAN, "vpn", RULES)
+    jumps = "-I INPUT 1 -j vpn-input\n"
+    drops = "".join(drop_rules(f"vpn-{chain}", "0x600/0x600") for chain in ("input", "output", "forward"))
+
+    assert (
+        mangle + "COMMIT\n"
+        == build_apply_script(CLEAN, "vpn", RULES, flow_analysis=ALL, current_mangle_rules=CLEAN_MANGLE).split(
+            "COMMIT\n", 1
+        )[0]
+        + "COMMIT\n"
+    )
+    assert filter_table == without_flow.replace(jumps, drops + jumps)
+
+
+@pytest.mark.parametrize("flow_analysis", [FORWARD_DROP, ALL_DROP])
+@pytest.mark.parametrize("ip_version", [4, 6])
+def test_drop_mode_composes_with_every_other_measure(flow_analysis: FlowAnalysis, ip_version: int) -> None:
+    with_flow = build_apply_script(CLEAN, "vpn", RULES, EVERY_MEASURE, ip_version, NAMES, flow_analysis)
+    without_flow = build_apply_script(CLEAN, "vpn", RULES, EVERY_MEASURE, ip_version, NAMES)
+    filter_table = with_flow.split("COMMIT\n", 1)[1]
+    lines = filter_table.splitlines()
+    drops = [line for line in lines if "tracker-blocker:flow_analysis" in line]
+
+    # The other rules stay as they are; the drops come after them, just before the jumps.
+    assert [line for line in lines if line not in drops] == without_flow.splitlines()
+    assert lines.index(drops[0]) == lines.index("-I INPUT 1 -j vpn-input") - len(drops)
+    assert len(drops) == 2 * (1 if flow_analysis.scope is Scope.FORWARD else 3)
+
+
+def test_drop_mode_leaves_nothing_behind_once_flow_analysis_is_off() -> None:
+    script = build_apply_script(
+        CLEAN, "vpn", RULES, flow_analysis=FlowAnalysis(mode=Mode.DROP), current_mangle_rules=CLEAN_MANGLE
+    )
+
+    assert script == build_apply_script(CLEAN, "vpn", RULES)
+
+
+def test_the_drops_of_the_flow_analysis_are_no_tracker_rules_for_status() -> None:
+    script = build_apply_script(CLEAN, "vpn", RULES, flow_analysis=FORWARD_DROP)
+    listing = CLEAN + "-N vpn-input\n-N vpn-output\n-N vpn-forward\n"
+    listing += "".join(
+        line.replace(" -j ", " -c 5 300 -j ", 1) + "\n"
+        for line in script.split("*filter\n")[1].splitlines()
+        if line.startswith("-A vpn-forward")
+    )
+
+    [_, _, forward] = parse_status(listing, "vpn", 4)
+
+    assert (forward.rules, forward.dropped_packets) == (1, 5)
 
 
 def test_apply_script_leaves_the_mangle_table_alone_while_flow_analysis_is_off() -> None:

@@ -27,10 +27,12 @@ from torrent_tracker_blocker.flow.classify import (
     MSE_KEY_MIN,
     MSE_THIRD_MIN,
     NEW_FLOW,
+    Detection,
     Flow,
     Segment,
     Verdict,
     advance,
+    is_known_protocol,
     looks_random,
     parse_packet,
 )
@@ -51,8 +53,8 @@ def random_bytes(size: int) -> bytes:
     return RANDOM.randbytes(size)
 
 
-def verdicts(packets: list[bytes]) -> list[Verdict]:
-    """The verdict on the flow after each packet."""
+def flows(packets: list[bytes], encrypted_handshakes: bool = True) -> list[Flow]:
+    """What is known about the flow after each packet."""
     flow = NEW_FLOW
     found = []
 
@@ -60,10 +62,21 @@ def verdicts(packets: list[bytes]) -> list[Verdict]:
         segment = parse_packet(packet)
         assert segment is not None
         _, side = flow_key(segment)
-        flow = advance(flow, side, segment)
-        found.append(flow.verdict)
+        flow = advance(flow, side, segment, encrypted_handshakes)
+        found.append(flow)
 
     return found
+
+
+def verdicts(packets: list[bytes], encrypted_handshakes: bool = True) -> list[Verdict]:
+    """The verdict on the flow after each packet."""
+    return [flow.verdict for flow in flows(packets, encrypted_handshakes)]
+
+
+def segment_of(packet: bytes) -> Segment:
+    segment = parse_packet(packet)
+    assert segment is not None
+    return segment
 
 
 def stream(*payloads: tuple[str, bytes], ip_version: int = 4) -> list[bytes]:
@@ -86,9 +99,73 @@ def test_encrypted_handshakes_are_bittorrent_after_three_payloads(name: str, ip_
     assert found[3:] == [Verdict.BITTORRENT] * (len(found) - 3)
 
 
+@pytest.mark.parametrize("name", MSE_FLOWS)
+def test_encrypted_handshakes_are_told_by_the_handshake(name: str) -> None:
+    assert flows(build_flow(name))[2].detection is Detection.HANDSHAKE
+
+
 @pytest.mark.parametrize("ip_version", IP_VERSIONS)
-def test_a_plaintext_peer_handshake_is_bittorrent_at_once(ip_version: int) -> None:
-    assert verdicts(build_flow("plain-aria2-to-libtorrent.flow", ip_version))[0] is Verdict.BITTORRENT
+@pytest.mark.parametrize("name", MSE_FLOWS)
+def test_encrypted_handshakes_are_clean_without_their_heuristic(name: str, ip_version: int) -> None:
+    assert verdicts(build_flow(name, ip_version), encrypted_handshakes=False)[0] is Verdict.CLEAN
+
+
+def test_the_known_false_positive_is_clean_without_the_heuristic() -> None:
+    packets = stream((">", SHADOWSOCKS), ("<", random_bytes(300)), (">", random_bytes(80)))
+
+    assert verdicts(packets, encrypted_handshakes=False) == [Verdict.CLEAN] * 3
+
+
+@pytest.mark.parametrize("encrypted_handshakes", [True, False])
+@pytest.mark.parametrize("ip_version", IP_VERSIONS)
+def test_a_plaintext_peer_handshake_is_bittorrent_at_once(ip_version: int, encrypted_handshakes: bool) -> None:
+    [first, *_] = flows(build_flow("plain-aria2-to-libtorrent.flow", ip_version), encrypted_handshakes)
+
+    assert (first.verdict, first.detection) == (Verdict.BITTORRENT, Detection.PLAINTEXT)
+
+
+@pytest.mark.parametrize("encrypted_handshakes", [True, False])
+@pytest.mark.parametrize(("name", "protocol"), BITTORRENT_PAYLOADS)
+def test_bittorrent_packets_are_bittorrent_with_or_without_the_heuristic(
+    name: str, protocol: int, encrypted_handshakes: bool
+) -> None:
+    [flow] = flows([build(read_payload(name), protocol)], encrypted_handshakes)
+
+    assert (flow.verdict, flow.detection) == (Verdict.BITTORRENT, Detection.PLAINTEXT)
+
+
+@pytest.mark.parametrize("name", TLS_FLOWS)
+def test_tls_is_clean_without_the_heuristic(name: str) -> None:
+    assert verdicts(build_flow(name), encrypted_handshakes=False)[0] is Verdict.CLEAN
+
+
+@pytest.mark.parametrize(("name", "protocol", "port"), CLEAN_PAYLOADS)
+def test_other_protocols_are_clean_without_the_heuristic(name: str, protocol: int, port: int) -> None:
+    packet = build(read_payload(name), protocol, destination=(SERVER[4], port))
+
+    assert verdicts([packet], encrypted_handshakes=False) == [Verdict.CLEAN]
+
+
+@pytest.mark.parametrize("ip_version", IP_VERSIONS)
+def test_known_protocols_are_known(ip_version: int) -> None:
+    server = SERVER[ip_version]
+    packets = [build_flow(name, ip_version)[0] for name in TLS_FLOWS]
+    packets += [
+        build(read_payload(name), protocol, ip_version, destination=(server, port))
+        for name, protocol, port in CLEAN_PAYLOADS
+    ]
+
+    assert all(is_known_protocol(segment_of(packet)) for packet in packets)
+
+
+@pytest.mark.parametrize("ip_version", IP_VERSIONS)
+def test_bittorrent_and_random_payloads_are_not_known_protocols(ip_version: int) -> None:
+    packets = [packet for name in MSE_FLOWS for packet in build_flow(name, ip_version)]
+    # Announces to HTTP trackers are HTTP, and BitTorrent by their parameter.
+    packets += [build(read_payload(name), UDP, ip_version) for name, protocol in BITTORRENT_PAYLOADS if protocol == UDP]
+    packets += [build(SHADOWSOCKS, TCP, ip_version), build(random_bytes(100), UDP, ip_version)]
+
+    assert not any(is_known_protocol(segment_of(packet)) for packet in packets)
 
 
 @pytest.mark.parametrize("ip_version", IP_VERSIONS)
@@ -279,7 +356,7 @@ def test_every_cut_of_a_real_packet_is_judged_without_error(packet: bytes) -> No
         segment = parse_packet(packet[:end])
 
         if segment is not None:
-            advance(Flow(), 0, segment)
+            advance(Flow(), 0, segment, True)
 
 
 @pytest.mark.parametrize("version", [0x45, 0x60, 0x4F, None])
@@ -293,8 +370,8 @@ def test_random_bytes_are_judged_without_error(version: int | None) -> None:
         segment = parse_packet(data)
 
         if segment is not None:
-            flow = advance(NEW_FLOW, 0, segment)
-            advance(advance(flow, 1, segment), 0, segment)
+            flow = advance(NEW_FLOW, 0, segment, True)
+            advance(advance(flow, 1, segment, True), 0, segment, True)
 
 
 def test_random_payloads_in_real_headers_are_judged_without_error() -> None:
@@ -304,4 +381,4 @@ def test_random_payloads_in_real_headers_are_judged_without_error() -> None:
         segment = parse_packet(packet)
 
         assert segment is not None
-        advance(advance(NEW_FLOW, 0, segment), 1, segment)
+        advance(advance(NEW_FLOW, 0, segment, True), 1, segment, True)

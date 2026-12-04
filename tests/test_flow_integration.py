@@ -23,7 +23,7 @@ import pytest
 
 from torrent_tracker_blocker.firewall import apply_rules, remove_rules
 from torrent_tracker_blocker.flow.daemon import STATS_FILE
-from torrent_tracker_blocker.flow.settings import FlowAnalysis
+from torrent_tracker_blocker.flow.settings import FlowAnalysis, Mode
 from torrent_tracker_blocker.measures import Scope
 from torrent_tracker_blocker.rules import TrackerRule
 
@@ -49,34 +49,58 @@ NETWORKS = {
     },
 }
 SERVER_PORT = 6881
+# More addresses of the server, for a client that talks to many: peer_behavior counts addresses.
+PEER_ADDRESSES = {
+    4: [f"10.99.2.{10 + index}" for index in range(5)],
+    6: [f"2001:db8:99:2::{10 + index:x}" for index in range(5)],
+}
+PEER_THRESHOLD = 3
+PEER_PORT = 40000
+# Neither BitTorrent nor any protocol the classifier knows.
+UNKNOWN = bytes(range(1, 33))
 # Above the kernel's range of ephemeral ports, and a block of its own for every run: the connection
 # tracker remembers the connections of the previous run in the same container.
 CLIENT_PORTS = count(61000 + os.getpid() % 40 * 100)
 SECONDS = 10
-# Replays one side of a .flow fixture: sends its own payloads and waits for each of the other side's.
+# How long a replay that the firewall cuts off waits for the payload that never comes. Connecting may take
+# longer: neighbour discovery on a new IPv6 link sometimes loses the first SYN.
+CUT_SECONDS = 2
+# Replays one side of a .flow fixture: sends its own payloads and waits for each of the other side's,
+# printing how many payloads it is through.
 REPLAY = """
 import socket, sys
 role, path, host, port, client_port = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4]), int(sys.argv[5])
+timeout = float(sys.argv[6])
 flow = [(line[0], bytes.fromhex(line[2:])) for line in open(path).read().splitlines()]
 family = socket.AF_INET6 if ":" in host else socket.AF_INET
 if role == "server":
     server = socket.create_server((host, port), family=family)
+    server.settimeout(10)
     print("ready", flush=True)
     connection = server.accept()[0]
 else:
     connection = socket.create_connection((host, port), timeout=10, source_address=("", client_port))
-connection.settimeout(10)
+connection.settimeout(timeout)
 connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-for side, payload in flow:
+for index, (side, payload) in enumerate(flow):
     if (side == ">") == (role == "client"):
         connection.sendall(payload)
-        continue
-    data = b""
-    while len(data) < len(payload):
-        data += connection.recv(len(payload) - len(data)) or sys.exit("closed early")
-    if data != payload:
-        sys.exit("payload changed")
+    else:
+        data = b""
+        while len(data) < len(payload):
+            data += connection.recv(len(payload) - len(data)) or sys.exit("closed early")
+        if data != payload:
+            sys.exit("payload changed")
+    print(index + 1, flush=True)
 connection.close()
+"""
+# Sends one datagram to each of the given addresses, from one socket.
+SEND = """
+import socket, sys
+payload, port, addresses = bytes.fromhex(sys.argv[1]), int(sys.argv[2]), sys.argv[3:]
+with socket.socket(socket.AF_INET6 if ":" in addresses[0] else socket.AF_INET, socket.SOCK_DGRAM) as sock:
+    for address in addresses:
+        sock.sendto(payload, (address, port))
 """
 
 Stop = Callable[[], dict[str, int]]
@@ -109,6 +133,11 @@ def topology() -> Iterator[None]:
                 run(*in_namespace(name, "ip", family, "addr", "add", f"{address}/{length}", "dev", "eth0", "nodad"))
                 run(*in_namespace(name, "ip", family, "route", "add", "default", "via", router))
 
+        for addresses in PEER_ADDRESSES.values():
+            for address in addresses:
+                length = NETWORKS[6 if ":" in address else 4]["server"][2]
+                run(*in_namespace("server", "ip", "addr", "add", f"{address}/{length}", "dev", "eth0", "nodad"))
+
         yield
     finally:
         # The link first: a namespace goes away only once nothing uses it, which can take a while.
@@ -129,6 +158,22 @@ def rules(flow_analysis: FlowAnalysis) -> Iterator[None]:
     remove_rules(PREFIX)
 
 
+def config_text(flow_analysis: FlowAnalysis) -> str:
+    """The [flow_analysis] section of a configuration file."""
+    lines = [
+        f'scope = "{flow_analysis.scope}"',
+        f'mode = "{flow_analysis.mode}"',
+        f"encrypted_handshakes = {str(flow_analysis.encrypted_handshakes).lower()}",
+        f"peer_behavior = {str(flow_analysis.peer_behavior).lower()}",
+        f"queue = {flow_analysis.queue}",
+    ]
+
+    if flow_analysis.peer_threshold is not None:
+        lines.append(f"peer_threshold = {flow_analysis.peer_threshold}")
+
+    return "[flow_analysis]\n" + "\n".join(lines) + "\n"
+
+
 def queue_is_bound() -> bool:
     lines = Path("/proc/net/netfilter/nfnetlink_queue").read_text().splitlines()
     return any(line.split()[:1] == [str(QUEUE)] for line in lines)
@@ -138,9 +183,7 @@ def queue_is_bound() -> bool:
 def analyzer(tmp_path: Path, flow_analysis: FlowAnalysis) -> Iterator[Stop]:
     """Run `tracker-blocker analyze`; the returned function stops it and gives its final counters."""
     config = tmp_path / "config.toml"
-    config.write_text(
-        f'[flow_analysis]\nscope = "{flow_analysis.scope}"\nencrypted_handshakes = true\nqueue = {QUEUE}\n'
-    )
+    config.write_text(config_text(flow_analysis))
     STATS_FILE.unlink(missing_ok=True)
     command = "import sys; from torrent_tracker_blocker.cli import main; sys.exit(main())"
     process = subprocess.Popen([sys.executable, "-c", command, "analyze", "--config", str(config)])
@@ -162,22 +205,49 @@ def analyzer(tmp_path: Path, flow_analysis: FlowAnalysis) -> Iterator[Stop]:
         process.kill()
 
 
-def replay(name: str, ip_version: int, source: str = "client") -> None:
-    """Replay a .flow fixture from the client (or the host) to the server; fails unless every byte arrives."""
+def start_replay(name: str | Path, ip_version: int, source: str, seconds: float) -> tuple[int, int, int, int]:
+    """Replay a .flow fixture from the client (or the host) to the server.
+
+    Returns the exit code of the client and how many payloads it got
+    through, then the same for the server.
+    """
     server_address = NETWORKS[ip_version]["server"][0]
-    arguments = [str(DATA / name), server_address, str(SERVER_PORT), str(next(CLIENT_PORTS))]
+    arguments = [str(DATA / name), server_address, str(SERVER_PORT), str(next(CLIENT_PORTS)), str(seconds)]
     server_command = in_namespace("server", sys.executable, "-c", REPLAY, "server", *arguments)
 
-    with subprocess.Popen(server_command, stdout=subprocess.PIPE, text=True) as server:
+    with subprocess.Popen(server_command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True) as server:
         try:
             assert server.stdout is not None and server.stdout.readline() == "ready\n"
             client = subprocess.run(
-                in_namespace(source, sys.executable, "-c", REPLAY, "client", *arguments), timeout=SECONDS, check=False
+                in_namespace(source, sys.executable, "-c", REPLAY, "client", *arguments),
+                timeout=SECONDS + seconds,
+                check=False,
+                capture_output=True,
+                text=True,
             )
-            assert client.returncode == 0, f"client of {name} failed"
-            assert server.wait(SECONDS) == 0, f"server of {name} failed"
+            server_output, _ = server.communicate(timeout=SECONDS + seconds)
         finally:
             server.kill()
+
+    return client.returncode, len(client.stdout.split()), server.returncode, len(server_output.split())
+
+
+def replay(name: str | Path, ip_version: int, source: str = "client") -> None:
+    """Replay a .flow fixture from the client (or the host) to the server; fails unless every byte arrives."""
+    client, _, server, _ = start_replay(name, ip_version, source, SECONDS)
+
+    assert client == 0, f"client of {name} failed"
+    assert server == 0, f"server of {name} failed"
+
+
+def replay_cut(name: str | Path, ip_version: int) -> int:
+    """Replay a .flow fixture that the firewall cuts off; return how many payloads the server got through."""
+    client, _, server, server_payloads = start_replay(name, ip_version, "client", CUT_SECONDS)
+
+    assert client != 0, f"client of {name} got through"
+    assert server != 0, f"server of {name} got through"
+
+    return server_payloads
 
 
 def counters(ip_version: int, chains: tuple[str, ...] = ("forward",)) -> dict[str, int]:
@@ -205,6 +275,14 @@ def counters(ip_version: int, chains: tuple[str, ...] = ("forward",)) -> dict[st
     return found
 
 
+def dropped(ip_version: int) -> int:
+    """Packets that the drop rules of the flow analysis dropped or rejected in our filter chain."""
+    command = "iptables" if ip_version == 4 else "ip6tables"
+    listing = [shlex.split(line) for line in run(command, "-w", "-v", "-S", f"{PREFIX}-forward").splitlines()]
+
+    return sum(int(tokens[tokens.index("-c") + 1]) for tokens in listing if "tracker-blocker:flow_analysis" in tokens)
+
+
 @pytest.mark.parametrize("ip_version", IP_VERSIONS)
 def test_observe_mode_finds_an_encrypted_handshake_and_drops_nothing(
     topology: None, rules: None, analyzer: Stop, ip_version: int
@@ -219,6 +297,7 @@ def test_observe_mode_finds_an_encrypted_handshake_and_drops_nothing(
     # The packets after the verdict skip the queue: the connection mark has it.
     assert found["decided"] >= 1
     assert found["queued"] == stats["packets"]
+    assert dropped(ip_version) == 0
 
 
 @pytest.mark.parametrize("ip_version", IP_VERSIONS)
@@ -257,3 +336,67 @@ def test_scope_all_covers_the_connections_of_the_host(
     assert (stats["flows_bittorrent"], stats["flows_clean"], stats["errors"]) == (1, 0, 0)
     assert found["bittorrent"] == 1
     assert found["queued"] == stats["packets"]
+
+
+DROP = FlowAnalysis(Scope.FORWARD, Mode.DROP, encrypted_handshakes=True, queue=QUEUE)
+
+
+@pytest.mark.parametrize("flow_analysis", [DROP])
+@pytest.mark.parametrize("ip_version", IP_VERSIONS)
+def test_drop_mode_cuts_an_encrypted_handshake_off_at_the_packet_that_decides(
+    topology: None, rules: None, analyzer: Stop, ip_version: int
+) -> None:
+    # The server gets the client's key and sends its own; the client's third payload decides, and never arrives.
+    assert replay_cut("mse-transmission-to-aria2.flow", ip_version) == 2
+
+    stats = analyzer()
+
+    assert (stats["flows_bittorrent"], stats["bittorrent_by_handshake"], stats["errors"]) == (1, 1, 0)
+    assert counters(ip_version)["bittorrent"] == 1
+    assert dropped(ip_version) >= 1
+
+
+@pytest.mark.parametrize("flow_analysis", [DROP])
+@pytest.mark.parametrize("ip_version", IP_VERSIONS)
+def test_drop_mode_lets_tls_through(topology: None, rules: None, analyzer: Stop, ip_version: int) -> None:
+    replay("tls-clienthello-curl.flow", ip_version)
+
+    stats = analyzer()
+
+    assert (stats["flows_bittorrent"], stats["flows_clean"], stats["errors"]) == (0, 1, 0)
+    assert dropped(ip_version) == 0
+
+
+def talk_to_many(ip_version: int) -> None:
+    """Send an unknown datagram from the client to one more address than the threshold."""
+    addresses = PEER_ADDRESSES[ip_version][: PEER_THRESHOLD + 1]
+    run(*in_namespace("client", sys.executable, "-c", SEND, UNKNOWN.hex(), str(PEER_PORT), *addresses))
+
+
+@pytest.mark.parametrize(
+    "flow_analysis",
+    [
+        FlowAnalysis(Scope.FORWARD, mode, peer_behavior=True, peer_threshold=PEER_THRESHOLD, queue=QUEUE)
+        for mode in Mode
+    ],
+)
+@pytest.mark.parametrize("ip_version", IP_VERSIONS)
+def test_peer_behavior_takes_the_unknown_connections_of_a_busy_client_for_bittorrent(
+    topology: None, rules: None, analyzer: Stop, flow_analysis: FlowAnalysis, tmp_path: Path, ip_version: int
+) -> None:
+    unknown = tmp_path / "unknown.flow"
+    unknown.write_text(f"> {UNKNOWN.hex()}\n< {UNKNOWN.hex()}\n")
+    talk_to_many(ip_version)
+
+    if flow_analysis.mode is Mode.DROP:
+        assert replay_cut(unknown, ip_version) == 0
+    else:
+        replay(unknown, ip_version)
+
+    replay("tls-clienthello-curl.flow", ip_version)
+    stats = analyzer()
+
+    # The datagram that crossed the threshold and the TCP connection.
+    assert (stats["clients_flagged"], stats["bittorrent_by_peer_behavior"], stats["flows_clean"]) == (1, 2, 1)
+    assert stats["errors"] == 0
+    assert (dropped(ip_version) > 0) is (flow_analysis.mode is Mode.DROP)

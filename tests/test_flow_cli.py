@@ -79,7 +79,8 @@ def test_analyze_without_a_configuration_file_does_nothing(caplog: pytest.LogCap
     ("content", "message"),
     [
         ('[flow_analysis]\nscope = "forward"\n', "flow_analysis needs a heuristic"),
-        ('[flow_analysis]\nmode = "drop"\n', "is not supported yet"),
+        ('[flow_analysis]\nmode = "block"\n', 'must be "observe" or "drop"'),
+        ("[flow_analysis]\npeer_behavior = true\n", "peer_behavior needs peer_threshold"),
         ("[flow_analysis]\nqueue = -1\n", "queue must be a whole number"),
     ],
 )

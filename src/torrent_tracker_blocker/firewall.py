@@ -19,7 +19,7 @@ from dataclasses import dataclass
 from itertools import pairwise
 from pathlib import Path
 
-from torrent_tracker_blocker.flow.settings import NO_FLOW_ANALYSIS, FlowAnalysis
+from torrent_tracker_blocker.flow.settings import NO_FLOW_ANALYSIS, FlowAnalysis, Mode
 from torrent_tracker_blocker.measures import NO_MEASURES, Measures, Scope
 from torrent_tracker_blocker.names import TrackerName
 from torrent_tracker_blocker.rules import TrackerRule
@@ -112,6 +112,12 @@ FLOW_ANALYSIS_QUEUE_MATCHES = tuple(
     for protocol in ("-p tcp -m tcp ! --tcp-flags SYN SYN", "-p udp")
 )
 FLOW_ANALYSIS_QUEUE_TARGET = "NFQUEUE --queue-num {queue} --queue-bypass"
+# Drop mode: the filter rules that cut off the connections whose mark says BitTorrent, tagged like the
+# rules of the other measures there. The mangle rules have saved the mark by the time filter sees the
+# packet that decided, so that packet goes too. TCP gets a reset, as with tracker_names: both ends give
+# up at once instead of resending into the void until they time out, and the connection tracker closes
+# the connection instead of keeping it open.
+FLOW_ANALYSIS_DROPS = (("-p tcp ", "REJECT --reject-with tcp-reset"), ("", "DROP"))
 
 
 class FirewallError(Exception):
@@ -227,6 +233,20 @@ def _bits(bits: int) -> str:
     return f"{bits:#x}/{bits:#x}"
 
 
+def _flow_analysis_drops(prefix: str, flow_analysis: FlowAnalysis) -> list[str]:
+    if flow_analysis.mode is not Mode.DROP:
+        return []
+
+    marks = flow_analysis.marks
+    bittorrent = f"-m connmark --mark {_bits(marks.decided | marks.bittorrent)}"
+
+    return [
+        _measure_drop(chain, f"{protocol}{bittorrent}", FLOW_ANALYSIS_TAG, target)
+        for chain in _measure_chains(prefix, flow_analysis.scope, FLOW_ANALYSIS_HOST_CHAINS)
+        for protocol, target in FLOW_ANALYSIS_DROPS
+    ]
+
+
 def _flow_analysis_rules(chain: str, flow_analysis: FlowAnalysis) -> list[str]:
     marks = flow_analysis.marks
     verdict = marks.decided | marks.bittorrent
@@ -240,7 +260,7 @@ def _flow_analysis_rules(chain: str, flow_analysis: FlowAnalysis) -> list[str]:
             FLOW_ANALYSIS_TAG,
             f"CONNMARK --save-mark --nfmask {verdict:#x} --ctmask {verdict:#x}",
         ),
-        # Observe mode only counts the connections found to be BitTorrent.
+        # Counts the connections found to be BitTorrent; in drop mode the filter rules drop them.
         (f"-m mark --mark {_bits(marks.seen | verdict)}", FLOW_ANALYSIS_BITTORRENT_TAG, "RETURN"),
         # Judged: on to the rules after ours.
         (f"-m mark --mark {_bits(marks.seen)}", FLOW_ANALYSIS_TAG, "RETURN"),
@@ -299,7 +319,8 @@ def build_apply_script(
     output of its ``iptables -S`` or ``ip6tables -S``, and the rules are of
     that version. ``tracker_names`` are what the tracker_names measure blocks.
     ``current_mangle_rules`` is the listing of the mangle table, where the
-    flow analysis has its chains.
+    flow analysis has its chains; in drop mode it adds the rules that drop
+    to the filter chains as well.
     """
     chains = _own_chains(prefix)
     lines = [*_flow_analysis_script(current_mangle_rules, prefix, flow_analysis), "*filter"]
@@ -313,6 +334,7 @@ def build_apply_script(
         lines += [_drop_command(builtin, chain, rule) for rule in rules]
 
     lines += _measure_commands(prefix, measures, ip_version, tracker_names)
+    lines += _flow_analysis_drops(prefix, flow_analysis)
     # Jumps go first so that earlier ACCEPT rules cannot bypass the block list.
     lines += [f"-I {builtin} 1 -j {chain}" for builtin, chain in zip(BUILTIN_CHAINS, chains, strict=True)]
     lines.append("COMMIT")

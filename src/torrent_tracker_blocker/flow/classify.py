@@ -8,7 +8,7 @@ in tests/data/README.md.
 
 import math
 from dataclasses import dataclass, replace
-from enum import Enum
+from enum import Enum, StrEnum
 
 TCP = 6
 UDP = 17
@@ -107,6 +107,17 @@ class Verdict(Enum):
     BITTORRENT = "bittorrent"
 
 
+class Detection(StrEnum):
+    """What gave a BitTorrent flow away."""
+
+    # Unencrypted BitTorrent: a peer handshake, a DHT message, a tracker request or a uTP request.
+    PLAINTEXT = "plaintext"
+    # The encrypted handshake (MSE).
+    HANDSHAKE = "handshake"
+    # A client that talks to too many remote addresses at once; decided by the daemon, not here.
+    PEER_BEHAVIOR = "peer_behavior"
+
+
 @dataclass(frozen=True, slots=True)
 class Segment:
     """The transport header fields and the payload of a TCP segment or UDP datagram."""
@@ -127,6 +138,8 @@ class Flow:
     """What the classifier knows about a flow after the packets it has seen."""
 
     verdict: Verdict = Verdict.UNDECIDED
+    # Set with a BITTORRENT verdict.
+    detection: Detection | None = None
     # The side (0 or 1) that sent the first payload, and how many payloads of the handshake came in turn:
     # the opener's key, then the other side's key, then the opener's third payload decides.
     opener: int = 0
@@ -136,6 +149,7 @@ class Flow:
 
 
 NEW_FLOW = Flow()
+PLAINTEXT_BITTORRENT = Flow(Verdict.BITTORRENT, Detection.PLAINTEXT)
 
 
 def _transport(protocol: int, source: bytes, destination: bytes, data: bytes, length: int) -> Segment | None:
@@ -318,11 +332,16 @@ def _is_mse_key(segment: Segment) -> bool:
     )
 
 
+def is_known_protocol(segment: Segment) -> bool:
+    """Whether the payload belongs to one of the protocols that make a flow clean as soon as they are seen."""
+    return _is_known_datagram(segment) if segment.protocol == UDP else _is_known_stream(segment)
+
+
 def _datagram(flow: Flow, segment: Segment) -> Flow:
     # uTP, the DHT and the UDP tracker client share one socket, so every datagram is judged on its own.
     # uTP connections are recognised by their request, whose header is plaintext even when MSE runs inside.
     if _is_bittorrent_datagram(segment):
-        return Flow(Verdict.BITTORRENT)
+        return PLAINTEXT_BITTORRENT
 
     if _is_known_datagram(segment):
         return Flow(Verdict.CLEAN)
@@ -330,7 +349,7 @@ def _datagram(flow: Flow, segment: Segment) -> Flow:
     return flow
 
 
-def _stream(flow: Flow, side: int, segment: Segment) -> Flow:
+def _stream(flow: Flow, side: int, segment: Segment, encrypted_handshakes: bool) -> Flow:
     fingerprint = (side, hash(segment.payload))
 
     if fingerprint == flow.previous:
@@ -339,7 +358,10 @@ def _stream(flow: Flow, side: int, segment: Segment) -> Flow:
     is_opener = side == flow.opener
 
     if flow.payloads == 0 and _is_bittorrent_stream(segment.payload):
-        return Flow(Verdict.BITTORRENT)
+        return PLAINTEXT_BITTORRENT
+
+    if not encrypted_handshakes:
+        return Flow(Verdict.CLEAN)
 
     # Each side waits for the other's payload before it sends its next one: a payload out of turn, or one
     # that does not fit its place in the handshake, ends the suspicion.
@@ -349,18 +371,22 @@ def _stream(flow: Flow, side: int, segment: Segment) -> Flow:
     if flow.payloads == 1 and not is_opener and _is_mse_key(segment):
         return replace(flow, payloads=2, previous=fingerprint)
 
-    if flow.payloads == 2 and is_opener and segment.length >= MSE_THIRD_MIN:
-        return Flow(Verdict.BITTORRENT if looks_random(segment.payload) else Verdict.CLEAN)
+    if flow.payloads == 2 and is_opener and segment.length >= MSE_THIRD_MIN and looks_random(segment.payload):
+        return Flow(Verdict.BITTORRENT, Detection.HANDSHAKE)
 
     return Flow(Verdict.CLEAN)
 
 
-def advance(flow: Flow, side: int, segment: Segment) -> Flow:
-    """What is known about a flow after one more of its segments, sent by ``side`` (0 or 1)."""
+def advance(flow: Flow, side: int, segment: Segment, encrypted_handshakes: bool) -> Flow:
+    """What is known about a flow after one more of its segments, sent by ``side`` (0 or 1).
+
+    Without ``encrypted_handshakes`` a TCP flow is decided on its first
+    payload: BitTorrent if it is unencrypted BitTorrent, clean otherwise.
+    """
     if flow.verdict is not Verdict.UNDECIDED or segment.length == 0:
         return flow
 
     if segment.protocol == UDP:
         return _datagram(flow, segment)
 
-    return _stream(flow, side, segment)
+    return _stream(flow, side, segment, encrypted_handshakes)

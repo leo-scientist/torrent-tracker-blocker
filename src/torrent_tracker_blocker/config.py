@@ -14,10 +14,19 @@ SECTIONS = {
     "connection_limit": ("scope", "max_connections"),
     "utp": ("scope",),
     "tracker_names": ("scope",),
-    "flow_analysis": ("scope", "mode", "encrypted_handshakes", "queue", "mark_mask", "log_flows"),
+    "flow_analysis": (
+        "scope",
+        "mode",
+        "encrypted_handshakes",
+        "peer_behavior",
+        "peer_threshold",
+        "queue",
+        "mark_mask",
+        "log_flows",
+    ),
 }
 # The options of [flow_analysis] that FlowAnalysis checks itself.
-FLOW_ANALYSIS_VALUES = ("encrypted_handshakes", "queue", "mark_mask", "log_flows")
+FLOW_ANALYSIS_VALUES = ("encrypted_handshakes", "peer_behavior", "peer_threshold", "queue", "mark_mask", "log_flows")
 
 
 @dataclass(frozen=True)
@@ -59,11 +68,8 @@ def _scope(section: dict[str, Any], name: str) -> Scope:
 def _mode(section: dict[str, Any]) -> Mode:
     value = section.get("mode", Mode.OBSERVE.value)
 
-    if value == "drop":
-        raise ConfigError('mode = "drop" in [flow_analysis] is not supported yet: use "observe"')
-
     if not isinstance(value, str) or value not in list(Mode):
-        raise ConfigError(f'mode in [flow_analysis] must be "observe", not {value!r}')
+        raise ConfigError(f'mode in [flow_analysis] must be "observe" or "drop", not {value!r}')
 
     return Mode(value)
 

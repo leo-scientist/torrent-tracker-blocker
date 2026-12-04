@@ -4,7 +4,14 @@ from pathlib import Path
 import pytest
 
 from torrent_tracker_blocker.config import DEFAULTS, Config, load_config
-from torrent_tracker_blocker.flow.settings import DEFAULT_QUEUE, NO_FLOW_ANALYSIS, FlowAnalysis, Marks, Mode
+from torrent_tracker_blocker.flow.settings import (
+    DEFAULT_QUEUE,
+    MAX_PEER_THRESHOLD,
+    NO_FLOW_ANALYSIS,
+    FlowAnalysis,
+    Marks,
+    Mode,
+)
 from torrent_tracker_blocker.measures import MAX_CONNECTIONS_CEILING, NO_MEASURES, ConfigError, Measures, Scope
 
 SCOPE_COMBINATIONS = list(product(Scope, Scope))
@@ -153,6 +160,8 @@ def test_load_config_reports_a_missing_file(tmp_path: Path) -> None:
 
 
 FLOW_ANALYSIS_ON = FlowAnalysis(Scope.FORWARD, encrypted_handshakes=True)
+HEURISTICS = "set encrypted_handshakes = true, peer_behavior = true or both"
+THRESHOLD = "to how many remote addresses a client may talk at once"
 
 
 @pytest.mark.parametrize(
@@ -165,7 +174,31 @@ FLOW_ANALYSIS_ON = FlowAnalysis(Scope.FORWARD, encrypted_handshakes=True)
         (
             '[flow_analysis]\nscope = "all"\nmode = "observe"\nencrypted_handshakes = true\nqueue = 0\n'
             "mark_mask = 0x00000007\nlog_flows = true\n",
-            FlowAnalysis(Scope.ALL, Mode.OBSERVE, True, 0, 7, True),
+            FlowAnalysis(Scope.ALL, Mode.OBSERVE, True, False, None, 0, 7, True),
+        ),
+        (
+            '[flow_analysis]\nscope = "forward"\nmode = "drop"\nencrypted_handshakes = true\n',
+            FlowAnalysis(Scope.FORWARD, Mode.DROP, encrypted_handshakes=True),
+        ),
+        (
+            '[flow_analysis]\nscope = "all"\nmode = "drop"\npeer_behavior = true\npeer_threshold = 50\n',
+            FlowAnalysis(Scope.ALL, Mode.DROP, peer_behavior=True, peer_threshold=50),
+        ),
+        (
+            '[flow_analysis]\nscope = "forward"\nencrypted_handshakes = true\npeer_behavior = true\n'
+            f"peer_threshold = {MAX_PEER_THRESHOLD}\n",
+            FlowAnalysis(
+                Scope.FORWARD, encrypted_handshakes=True, peer_behavior=True, peer_threshold=MAX_PEER_THRESHOLD
+            ),
+        ),
+        (
+            '[flow_analysis]\nscope = "forward"\nencrypted_handshakes = true\npeer_threshold = 1\n',
+            FlowAnalysis(Scope.FORWARD, encrypted_handshakes=True, peer_threshold=1),
+        ),
+        ('[flow_analysis]\nmode = "drop"\n', FlowAnalysis(mode=Mode.DROP)),
+        (
+            "[flow_analysis]\npeer_behavior = true\npeer_threshold = 7\n",
+            FlowAnalysis(peer_behavior=True, peer_threshold=7),
         ),
         ("[flow_analysis]\nqueue = 65535\nmark_mask = 0xffffffff\n", FlowAnalysis(queue=65535, mark_mask=2**32 - 1)),
         # Settings for later, while the analysis is off.
@@ -179,7 +212,9 @@ def test_load_config_reads_the_flow_analysis(tmp_path: Path, content: str, flow_
 
 def test_flow_analysis_defaults() -> None:
     assert DEFAULTS.flow_analysis == NO_FLOW_ANALYSIS
-    assert FlowAnalysis(Scope.OFF, Mode.OBSERVE, False, DEFAULT_QUEUE, 0x0F000000, False) == NO_FLOW_ANALYSIS
+    assert FlowAnalysis(Scope.OFF, Mode.OBSERVE, False, False, None, DEFAULT_QUEUE, 0x0F000000, False) == (
+        NO_FLOW_ANALYSIS
+    )
     assert DEFAULT_QUEUE != 0
     assert NO_FLOW_ANALYSIS.marks == Marks(seen=0x01000000, decided=0x02000000, bittorrent=0x04000000)
 
@@ -201,18 +236,38 @@ def test_the_mark_bits_are_the_lowest_of_the_mask(mark_mask: int, marks: Marks) 
     [
         ('[flow-analysis]\nscope = "all"\n', "unknown section or option 'flow-analysis'"),
         ('flow_analysis = "all"\n', r"'flow_analysis' must be a section: \[flow_analysis\]"),
-        ("[flow_analysis]\npeer_behavior = true\n", r"unknown option 'peer_behavior' in \[flow_analysis\]"),
+        ("[flow_analysis]\npeer_behaviour = true\n", r"unknown option 'peer_behaviour' in \[flow_analysis\]"),
         ("[flow_analysis]\nqueues = 5\n", r"unknown option 'queues' in \[flow_analysis\]"),
         ('[flow_analysis]\nscope = "on"\n', r"scope in \[flow_analysis\] must be .* not 'on'"),
-        ('[flow_analysis]\nscope = "forward"\n', "flow_analysis needs a heuristic: set encrypted_handshakes = true"),
+        ('[flow_analysis]\nscope = "forward"\n', f"flow_analysis needs a heuristic: {HEURISTICS}"),
+        ('[flow_analysis]\nscope = "all"\nencrypted_handshakes = false\n', f"needs a heuristic: {HEURISTICS}"),
         (
-            '[flow_analysis]\nscope = "all"\nencrypted_handshakes = false\n',
-            "flow_analysis needs a heuristic: set encrypted_handshakes = true",
+            '[flow_analysis]\nscope = "forward"\nmode = "drop"\npeer_behavior = false\npeer_threshold = 5\n',
+            f"needs a heuristic: {HEURISTICS}",
         ),
-        ('[flow_analysis]\nmode = "drop"\n', r'mode = "drop" in \[flow_analysis\] is not supported yet: use "observe"'),
-        ('[flow_analysis]\nmode = "block"\n', r"mode in \[flow_analysis\] must be \"observe\", not 'block'"),
-        ('[flow_analysis]\nmode = "OBSERVE"\n', r"mode in \[flow_analysis\] must be \"observe\", not 'OBSERVE'"),
-        ("[flow_analysis]\nmode = true\n", r"mode in \[flow_analysis\] must be \"observe\", not True"),
+        (
+            '[flow_analysis]\nmode = "block"\n',
+            r"mode in \[flow_analysis\] must be \"observe\" or \"drop\", not 'block'",
+        ),
+        ('[flow_analysis]\nmode = "DROP"\n', r"mode in \[flow_analysis\] must be .* not 'DROP'"),
+        ('[flow_analysis]\nmode = "OBSERVE"\n', r"mode in \[flow_analysis\] must be .* not 'OBSERVE'"),
+        ("[flow_analysis]\nmode = true\n", r"mode in \[flow_analysis\] must be .* not True"),
+        ("[flow_analysis]\npeer_behavior = 1\n", "peer_behavior must be true or false, not 1"),
+        ('[flow_analysis]\npeer_behavior = "true"\n', "peer_behavior must be true or false, not 'true'"),
+        ("[flow_analysis]\npeer_behavior = true\n", f"peer_behavior needs peer_threshold: {THRESHOLD}"),
+        ('[flow_analysis]\nscope = "all"\npeer_behavior = true\n', f"peer_behavior needs peer_threshold: {THRESHOLD}"),
+        (
+            "[flow_analysis]\npeer_threshold = 0\n",
+            f"peer_threshold must be a whole number from 1 to {MAX_PEER_THRESHOLD}, not 0",
+        ),
+        (
+            f"[flow_analysis]\npeer_behavior = true\npeer_threshold = {MAX_PEER_THRESHOLD + 1}\n",
+            f"peer_threshold must be .* not {MAX_PEER_THRESHOLD + 1}",
+        ),
+        ("[flow_analysis]\npeer_behavior = true\npeer_threshold = -3\n", "peer_threshold must be .* not -3"),
+        ('[flow_analysis]\npeer_behavior = true\npeer_threshold = "50"\n', "peer_threshold must be .* not '50'"),
+        ("[flow_analysis]\npeer_behavior = true\npeer_threshold = 50.0\n", "peer_threshold must be .* not 50.0"),
+        ("[flow_analysis]\npeer_behavior = true\npeer_threshold = true\n", "peer_threshold must be .* not True"),
         ('[flow_analysis]\nencrypted_handshakes = "yes"\n', "encrypted_handshakes must be true or false, not 'yes'"),
         ("[flow_analysis]\nencrypted_handshakes = 1\n", "encrypted_handshakes must be true or false, not 1"),
         ("[flow_analysis]\nlog_flows = 0\n", "log_flows must be true or false, not 0"),

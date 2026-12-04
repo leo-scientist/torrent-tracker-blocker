@@ -6,7 +6,7 @@ import threading
 from pathlib import Path
 
 import pytest
-from packets import UDP, ack, build, build_flow, packet_message, read_payload
+from packets import MSE_FLOWS, UDP, ack, build, build_flow, packet_message, read_payload
 
 from torrent_tracker_blocker.flow import daemon
 from torrent_tracker_blocker.flow.classify import Verdict
@@ -72,7 +72,23 @@ def test_the_analyzer_returns_a_verdict_only_with_the_packet_that_decides() -> N
         Verdict.UNDECIDED,
     ]
     assert [analyzer.judge(packet, 0.0) for packet in TLS] == [Verdict.CLEAN, Verdict.UNDECIDED]
-    assert analyzer.stats == Stats(packets=6, flows_clean=1, flows_bittorrent=1)
+    assert analyzer.stats == Stats(packets=6, flows_clean=1, flows_bittorrent=1, bittorrent_by_handshake=1)
+
+
+@pytest.mark.parametrize("name", MSE_FLOWS)
+def test_without_encrypted_handshakes_the_analyzer_finds_the_handshake_clean(name: str) -> None:
+    analyzer = Analyzer(FlowAnalysis(Scope.FORWARD, peer_behavior=True, peer_threshold=100))
+
+    assert [analyzer.judge(packet, 0.0) for packet in build_flow(name)][0] is Verdict.CLEAN
+    assert analyzer.stats == Stats(packets=4, flows_clean=1)
+
+
+def test_without_encrypted_handshakes_plaintext_bittorrent_is_still_found() -> None:
+    analyzer = Analyzer(FlowAnalysis(Scope.FORWARD, peer_behavior=True, peer_threshold=100))
+
+    assert analyzer.judge(build_flow("plain-aria2-to-libtorrent.flow")[0], 0.0) is Verdict.BITTORRENT
+    assert analyzer.judge(build(read_payload("utp-syn-libtorrent.bin"), UDP), 0.0) is Verdict.BITTORRENT
+    assert analyzer.stats == Stats(packets=2, flows_bittorrent=2, bittorrent_by_plaintext=2)
 
 
 def test_the_analyzer_counts_flows_that_leave_undecided() -> None:
@@ -120,6 +136,11 @@ def test_every_packet_goes_back_with_repeat_and_keeps_the_marks_of_others(tmp_pa
         "flows_undecided": 0,
         "errors": 0,
         "overflows": 0,
+        "bittorrent_by_plaintext": 0,
+        "bittorrent_by_handshake": 1,
+        "bittorrent_by_peer_behavior": 0,
+        "clients_flagged": 0,
+        "clients_flagged_now": 0,
     }
 
 
@@ -153,7 +174,7 @@ def test_addresses_are_only_logged_with_log_flows(tmp_path: Path, caplog: pytest
     assert "10.77.0" not in caplog.text
 
     run_queue(tmp_path, MSE + TLS, flow=FlowAnalysis(Scope.FORWARD, encrypted_handshakes=True, log_flows=True))
-    assert "tcp 10.77.0.3:51413 - 10.77.0.2:6881: bittorrent" in caplog.text
+    assert "tcp 10.77.0.3:51413 - 10.77.0.2:6881: bittorrent by handshake" in caplog.text
     assert "tcp 10.77.0.3:40000 - 10.77.0.2:6881: clean" in caplog.text
     assert len(caplog.records) == 2
 
