@@ -46,5 +46,10 @@ def test_utp_needs_no_other_setting(utp: Scope) -> None:
     assert Measures(utp=utp).utp is utp
 
 
+@pytest.mark.parametrize("tracker_names", Scope)
+def test_tracker_names_need_no_other_setting(tracker_names: Scope) -> None:
+    assert Measures(tracker_names=tracker_names).tracker_names is tracker_names
+
+
 def test_scopes_are_spelled_as_in_the_configuration_file() -> None:
     assert [str(scope) for scope in Scope] == ["off", "forward", "all"]

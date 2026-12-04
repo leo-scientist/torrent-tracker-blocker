@@ -9,13 +9,14 @@ import socket
 import struct
 import subprocess
 from collections.abc import Iterator
-from itertools import product
+from itertools import count, product
 from pathlib import Path
 
 import pytest
 
 from torrent_tracker_blocker.firewall import ChainStatus, apply_rules, chain_statuses, remove_rules
 from torrent_tracker_blocker.measures import NO_MEASURES, Measures, Scope
+from torrent_tracker_blocker.names import TrackerName
 from torrent_tracker_blocker.rules import TrackerRule
 
 pytestmark = pytest.mark.skipif(
@@ -198,7 +199,7 @@ def test_remove_restores_the_original_firewall() -> None:
 
 
 SCOPE_COMBINATIONS = list(product(Scope, Scope))
-MEASURE_COMBINATIONS = list(product(Scope, repeat=3))
+MEASURE_COMBINATIONS = list(product(Scope, repeat=4))
 IP_VERSIONS = [4, 6]
 # Documentation ranges: routable, but nobody answers there.
 REMOTE = {4: "192.0.2.1", 6: "2001:db8::1"}
@@ -221,9 +222,18 @@ UTP = {
 SIGNATURES_TAG = '-m comment --comment "tracker-blocker:signatures"'
 CONNECTION_LIMIT_TAG = '-m comment --comment "tracker-blocker:connection_limit"'
 UTP_TAG = '-m comment --comment "tracker-blocker:utp"'
+TRACKER_NAMES_TAG = '-m comment --comment "tracker-blocker:tracker_names"'
+NAMES = [TrackerName("tracker.example.org", 443), TrackerName("alt.example.net", 8443)]
+TRACKER_NAMES = [
+    "-p tcp -m tcp --dport 443 -m connbytes --connbytes 0:5 --connbytes-mode packets --connbytes-dir original"
+    ' -m string --hex-string "|000013747261636b65722e6578616d706c652e6f7267|" --algo kmp',
+    "-p tcp -m tcp --dport 8443 -m connbytes --connbytes 0:5 --connbytes-mode packets --connbytes-dir original"
+    ' -m string --hex-string "|00000f616c742e6578616d706c652e6e6574|" --algo kmp',
+]
 SIGNATURE_CHAINS = {Scope.OFF: [], Scope.FORWARD: ["forward"], Scope.ALL: ["input", "output", "forward"]}
 CONNECTION_LIMIT_CHAINS = {Scope.OFF: [], Scope.FORWARD: ["forward"], Scope.ALL: ["output", "forward"]}
 UTP_CHAINS = SIGNATURE_CHAINS
+TRACKER_NAMES_CHAINS = CONNECTION_LIMIT_CHAINS
 
 HANDSHAKE = b"\x13BitTorrent protocol" + bytes(48)
 UTP_HEADER = bytes(20)
@@ -234,6 +244,18 @@ DHT_RESPONSE = (DATA / "dht-response-libtorrent-ipv6.bin").read_bytes()
 DNS_QUERY = (DATA / "dns-query.bin").read_bytes()
 UTP_SYNS = [(DATA / name).read_bytes() for name in ("utp-syn-libtorrent.bin", "utp-syn-transmission.bin")]
 STUN_REQUEST = (DATA / "stun-binding-request.bin").read_bytes()
+# The segment of each ClientHello that carries the name, tracker.example.org.
+NAMED_HELLO_SEGMENTS = [
+    bytes.fromhex(line[2:])
+    for name, index in [("curl", 0), ("chromium-sni-first", 0), ("chromium-sni-second", 1)]
+    for line in [(DATA / f"tls-clienthello-{name}.flow").read_text().splitlines()[index]]
+]
+UNNAMED_HELLO_SEGMENT = bytes.fromhex((DATA / "tls-clienthello-curl.flow").read_text().splitlines()[1][2:])
+# Every TCP connection of the tracker_names tests gets a source port of its own: the connection
+# tracker remembers how many packets a connection has sent long after a test, even into the next run
+# in the same container (scripts/integration-test.sh runs once per backend). Each run takes its own
+# block of ports.
+SOURCE_PORTS = count(20000 + os.getpid() % 400 * 100)
 TRACKER_CONNECT = bytes.fromhex("0000041727101980" + "00000000" + "12345678")
 ANNOUNCE = b"GET /announce?info_hash=%124Vx%9A&peer_id=-TR4000-000000000000&port=51413 HTTP/1.1\r\n\r\n"
 
@@ -256,9 +278,9 @@ def udp_is_dropped(ip_version: int, payload: bytes, port: int = 6881, host: str 
         return is_dropped(client, payload, (host or REMOTE[ip_version], port))
 
 
-def tcp_is_dropped(ip_version: int, payload: bytes) -> bool:
+def tcp_is_dropped(ip_version: int, payload: bytes, port: int = 6881, source_port: int = 40000) -> bool:
     """Send a hand-made TCP segment: a real connection needs somebody to answer the handshake."""
-    header = struct.pack("!HHIIBBHHH", 40000, 6881, 1, 1, 5 << 4, 0x18, 65535, 0, 0)
+    header = struct.pack("!HHIIBBHHH", source_port, port, 1, 1, 5 << 4, 0x18, 65535, 0, 0)
     with socket.socket(SOCKET_FAMILY[ip_version], socket.SOCK_RAW, socket.IPPROTO_TCP) as client:
         return is_dropped(client, header + payload, (REMOTE[ip_version], 0))
 
@@ -305,21 +327,25 @@ def expected_chain(ip_version: int, builtin: str, rules: list[TrackerRule], meas
         )
     if builtin in UTP_CHAINS[measures.utp]:
         lines.append(f"-A {chain} {UTP[ip_version]} {UTP_TAG} -j DROP")
+    if builtin in TRACKER_NAMES_CHAINS[measures.tracker_names]:
+        lines += [
+            f"-A {chain} {match} {TRACKER_NAMES_TAG} -j REJECT --reject-with tcp-reset" for match in TRACKER_NAMES
+        ]
 
     return lines
 
 
-@pytest.mark.parametrize(("signatures", "connection_limit", "utp"), MEASURE_COMBINATIONS)
+@pytest.mark.parametrize(("signatures", "connection_limit", "utp", "tracker_names"), MEASURE_COMBINATIONS)
 def test_every_combination_of_measures_installs_exactly_its_rules(
-    signatures: Scope, connection_limit: Scope, utp: Scope
+    signatures: Scope, connection_limit: Scope, utp: Scope, tracker_names: Scope
 ) -> None:
     before = iptables("-S"), ip6tables("-S")
     rules = [*RULES, IPV6_RULE]
-    measures = Measures(signatures, connection_limit, max_connections=37, utp=utp)
+    measures = Measures(signatures, connection_limit, 37, utp, tracker_names)
 
     # Whatever was configured before must leave no trace.
-    apply_rules(PREFIX, rules, Measures(Scope.ALL, Scope.ALL, max_connections=7, utp=Scope.ALL))
-    apply_rules(PREFIX, rules, measures)
+    apply_rules(PREFIX, rules, Measures(Scope.ALL, Scope.ALL, 7, Scope.ALL, Scope.ALL), NAMES[::-1])
+    apply_rules(PREFIX, rules, measures, NAMES)
 
     for ip_version in IP_VERSIONS:
         for builtin in ("input", "output", "forward"):
@@ -337,6 +363,7 @@ def test_every_combination_of_measures_installs_exactly_its_rules(
             signature_drops=0 if builtin in SIGNATURE_CHAINS[signatures] else None,
             connection_limit_drops=0 if builtin in CONNECTION_LIMIT_CHAINS[connection_limit] else None,
             utp_drops=0 if builtin in UTP_CHAINS[utp] else None,
+            tracker_name_drops=0 if builtin in TRACKER_NAMES_CHAINS[tracker_names] else None,
         )
         for ip_version in IP_VERSIONS
         for builtin in ("input", "output", "forward")
@@ -444,6 +471,58 @@ def test_utp_outside_its_scope_leaves_the_host_alone(ipv6_route: None, ip_versio
 
 
 @pytest.mark.parametrize("ip_version", IP_VERSIONS)
+def test_tracker_names_reset_the_connections_that_name_a_tracker(ipv6_route: None, ip_version: int) -> None:
+    apply_rules(PREFIX, RULES, Measures(tracker_names=Scope.ALL), NAMES)
+
+    assert all(tcp_is_dropped(ip_version, hello, 443, next(SOURCE_PORTS)) for hello in NAMED_HELLO_SEGMENTS)
+
+    output = chain_statuses(PREFIX)[1 if ip_version == 4 else 4]
+    assert (output.ip_version, output.name) == (ip_version, f"{PREFIX}-output")
+    assert (output.tracker_name_drops, output.dropped_packets) == (len(NAMED_HELLO_SEGMENTS), 0)
+
+
+@pytest.mark.parametrize("ip_version", IP_VERSIONS)
+def test_tracker_names_let_other_traffic_through(ipv6_route: None, ip_version: int) -> None:
+    hello = NAMED_HELLO_SEGMENTS[0]
+    others = [TrackerName("example.org", 443), TrackerName("nottracker.example.org", 443)]
+    apply_rules(PREFIX, RULES, Measures(tracker_names=Scope.ALL), [*others, TrackerName("tracker.example.org", 8443)])
+
+    assert not tcp_is_dropped(ip_version, hello, 443, next(SOURCE_PORTS))
+    assert not tcp_is_dropped(ip_version, UNNAMED_HELLO_SEGMENT, 443, next(SOURCE_PORTS))
+    assert tcp_is_dropped(ip_version, hello, 8443, next(SOURCE_PORTS))
+    assert chain_statuses(PREFIX)[1 if ip_version == 4 else 4].tracker_name_drops == 1
+
+
+@pytest.mark.parametrize("ip_version", IP_VERSIONS)
+def test_tracker_names_search_the_first_five_packets_of_a_connection(ipv6_route: None, ip_version: int) -> None:
+    hello = NAMED_HELLO_SEGMENTS[0]
+    port = next(SOURCE_PORTS)
+    apply_rules(PREFIX, RULES, Measures(tracker_names=Scope.ALL), NAMES)
+
+    assert [tcp_is_dropped(ip_version, UNNAMED_HELLO_SEGMENT, 443, port) for _ in range(4)] == [False] * 4
+    assert tcp_is_dropped(ip_version, hello, 443, port)
+    # The rejected packet counts too, which is why the rule resets the connection instead of dropping it.
+    assert not tcp_is_dropped(ip_version, hello, 443, port)
+
+
+@pytest.mark.parametrize("ip_version", IP_VERSIONS)
+@pytest.mark.parametrize("scope", [Scope.OFF, Scope.FORWARD])
+def test_tracker_names_outside_their_scope_leave_the_host_alone(
+    ipv6_route: None, ip_version: int, scope: Scope
+) -> None:
+    apply_rules(PREFIX, RULES, Measures(tracker_names=scope), NAMES)
+
+    assert not any(tcp_is_dropped(ip_version, hello, 443, next(SOURCE_PORTS)) for hello in NAMED_HELLO_SEGMENTS)
+
+
+def test_the_longest_tracker_name_can_be_installed() -> None:
+    name = TrackerName(f"{'a' * 63}.{'b' * 59}.c", 65535)
+    apply_rules(PREFIX, RULES, Measures(tracker_names=Scope.FORWARD), [name])
+
+    assert sum("connbytes" in line for line in listing(4, "-S", f"{PREFIX}-forward")) == 1
+
+
+@pytest.mark.parametrize("ip_version", IP_VERSIONS)
 def test_measures_never_apply_to_the_own_addresses_of_the_host(ip_version: int) -> None:
     apply_rules(PREFIX, RULES, Measures(Scope.ALL, Scope.ALL, max_connections=1, utp=Scope.ALL))
 
@@ -489,10 +568,11 @@ def test_the_smallest_and_the_largest_connection_limit_can_be_installed(ip_versi
 
 
 def test_measures_are_removed_by_applying_without_them() -> None:
-    apply_rules(PREFIX, RULES, Measures(Scope.ALL, Scope.ALL, max_connections=5, utp=Scope.ALL))
-    apply_rules(PREFIX, RULES, NO_MEASURES)
+    apply_rules(PREFIX, RULES, Measures(Scope.ALL, Scope.ALL, 5, Scope.ALL, Scope.ALL), NAMES)
+    apply_rules(PREFIX, RULES, NO_MEASURES, NAMES)
 
     for ip_version in IP_VERSIONS:
         assert not any(
-            "string" in line or "connlimit" in line or "length" in line for line in listing(ip_version, "-S")
+            "string" in line or "connlimit" in line or "length" in line or "connbytes" in line
+            for line in listing(ip_version, "-S")
         )

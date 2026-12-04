@@ -3,9 +3,10 @@
 import csv
 import ipaddress
 import os
-from collections.abc import Collection, Iterable
+from collections.abc import Callable, Collection, Iterable
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TextIO
 
 PROTOCOLS = ("tcp", "udp")
 MAX_PORT = 65535
@@ -112,15 +113,14 @@ def read_rules(path: Path, allow_private: bool = False) -> list[TrackerRule]:
     return list(dict.fromkeys(rules))
 
 
-def write_rules(path: Path, rules: Iterable[TrackerRule]) -> None:
-    """Replace the file in one step: a failed or interrupted write leaves it as it was."""
+def replace_file(path: Path, write: Callable[[TextIO], None]) -> None:
+    """Fill a file through ``write`` in one step: a failed or interrupted write leaves it as it was."""
     # In the same directory, because a rename is only atomic within one file system.
     temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
 
     try:
         with temporary.open("w", newline="") as file:
-            writer = csv.writer(file, lineterminator="\n")
-            writer.writerows((rule.protocol, rule.port, rule.ip) for rule in rules)
+            write(file)
             file.flush()
             os.fsync(file.fileno())
 
@@ -128,3 +128,13 @@ def write_rules(path: Path, rules: Iterable[TrackerRule]) -> None:
 
     finally:
         temporary.unlink(missing_ok=True)
+
+
+def write_rules(path: Path, rules: Iterable[TrackerRule]) -> None:
+    """Replace the file in one step: a failed or interrupted write leaves it as it was."""
+
+    def write(file: TextIO) -> None:
+        writer = csv.writer(file, lineterminator="\n")
+        writer.writerows((rule.protocol, rule.port, rule.ip) for rule in rules)
+
+    replace_file(path, write)

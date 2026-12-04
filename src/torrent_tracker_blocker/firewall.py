@@ -17,6 +17,7 @@ from itertools import pairwise
 from pathlib import Path
 
 from torrent_tracker_blocker.measures import NO_MEASURES, Measures, Scope
+from torrent_tracker_blocker.names import TrackerName
 from torrent_tracker_blocker.rules import TrackerRule
 
 logger = logging.getLogger(__name__)
@@ -53,6 +54,18 @@ UTP_MATCHES = {
     4: '-p udp -m length --length 48 -m string --hex-string "|4100|" --algo bm --from 28 --to 30',
     6: '-p udp -m length --length 68 -m string --hex-string "|4100|" --algo bm --from 48 --to 50',
 }
+# The server name in the first message of a TLS connection (ClientHello), with the name type (0, a host
+# name) and the two-byte length in front of it, so that tracker.example matches neither nottracker.example
+# nor tracker.example.net. The message often takes two segments and the name can stand in either of
+# them, up to 1500 bytes in, so the whole of the first packets the client sends is searched: SYN, ACK,
+# two segments and one to spare. A name that is split between two segments is missed.
+TRACKER_NAME_MATCH = (
+    "-p tcp -m tcp --dport {port} -m connbytes --connbytes 0:5 --connbytes-dir original --connbytes-mode packets"
+    ' -m string --hex-string "|00{length:04x}|{host}" --algo kmp'
+)
+# Not DROP: the connection tracker counts a dropped segment too, so a client that sent it again often
+# enough would get past the first packets. A reset ends the connection at once.
+TRACKER_NAMES_TARGET = "REJECT --reject-with tcp-reset"
 # Only connections that are being opened are counted against the limit and dropped: the ones
 # that are already established keep working. The limit is per source address.
 CONNECTION_LIMIT_MATCH = "-m conntrack --ctstate NEW -m connlimit --connlimit-above {limit} --connlimit-saddr"
@@ -62,11 +75,14 @@ CONNECTION_LIMIT_MATCH = "-m conntrack --ctstate NEW -m connlimit --connlimit-ab
 SIGNATURES_TAG = "tracker-blocker:signatures"
 CONNECTION_LIMIT_TAG = "tracker-blocker:connection_limit"
 UTP_TAG = "tracker-blocker:utp"
+TRACKER_NAMES_TAG = "tracker-blocker:tracker_names"
 # The chains of the host itself that a measure covers when its scope is not limited to forwarded
 # traffic. Connections are limited where they are opened from, so not in INPUT: a limit there
 # would cap how many clients a server on this host can have.
 SIGNATURE_HOST_CHAINS = ("INPUT", "OUTPUT")
 CONNECTION_LIMIT_HOST_CHAINS = ("OUTPUT",)
+# The client sends the server name, so INPUT would only see the connections to a server on this host.
+TRACKER_NAMES_HOST_CHAINS = ("OUTPUT",)
 
 
 class FirewallError(Exception):
@@ -100,6 +116,7 @@ class ChainStatus:
     signature_drops: int | None = None
     connection_limit_drops: int | None = None
     utp_drops: int | None = None
+    tracker_name_drops: int | None = None
 
 
 def chain_name(prefix: str, builtin: str) -> str:
@@ -139,11 +156,17 @@ def _measure_chains(prefix: str, scope: Scope, host_builtins: Sequence[str]) -> 
     return [chain_name(prefix, builtin) for builtin in builtins]
 
 
-def _measure_drop(chain: str, match: str, tag: str) -> str:
-    return f'-A {chain} {match} -m comment --comment "{tag}" -j DROP'
+def _measure_drop(chain: str, match: str, tag: str, target: str = "DROP") -> str:
+    return f'-A {chain} {match} -m comment --comment "{tag}" -j {target}'
 
 
-def _measure_commands(prefix: str, measures: Measures, ip_version: int) -> list[str]:
+def _tracker_name_match(name: TrackerName) -> str:
+    return TRACKER_NAME_MATCH.format(port=name.port, length=len(name.host), host=name.host)
+
+
+def _measure_commands(
+    prefix: str, measures: Measures, ip_version: int, tracker_names: Sequence[TrackerName]
+) -> list[str]:
     commands = [
         _measure_drop(chain, match, SIGNATURES_TAG)
         for chain in _measure_chains(prefix, measures.signatures, SIGNATURE_HOST_CHAINS)
@@ -158,6 +181,11 @@ def _measure_commands(prefix: str, measures: Measures, ip_version: int) -> list[
         _measure_drop(chain, UTP_MATCHES[ip_version], UTP_TAG)
         for chain in _measure_chains(prefix, measures.utp, SIGNATURE_HOST_CHAINS)
     ]
+    commands += [
+        _measure_drop(chain, _tracker_name_match(name), TRACKER_NAMES_TAG, TRACKER_NAMES_TARGET)
+        for chain in _measure_chains(prefix, measures.tracker_names, TRACKER_NAMES_HOST_CHAINS)
+        for name in tracker_names
+    ]
 
     return commands
 
@@ -168,12 +196,13 @@ def build_apply_script(
     rules: Sequence[TrackerRule],
     measures: Measures = NO_MEASURES,
     ip_version: int = IPV4.ip_version,
+    tracker_names: Sequence[TrackerName] = (),
 ) -> str:
     """Build iptables-restore input that replaces our chains with the given rules and measures.
 
     The script is for the firewall of ``ip_version``: ``current_rules`` is the
     output of its ``iptables -S`` or ``ip6tables -S``, and the rules are of
-    that version.
+    that version. ``tracker_names`` are what the tracker_names measure blocks.
     """
     chains = _own_chains(prefix)
     lines = ["*filter"]
@@ -189,7 +218,7 @@ def build_apply_script(
     for builtin, chain in zip(BUILTIN_CHAINS, chains, strict=True):
         lines += [_drop_command(builtin, chain, rule) for rule in rules]
 
-    lines += _measure_commands(prefix, measures, ip_version)
+    lines += _measure_commands(prefix, measures, ip_version, tracker_names)
     # Jumps go first so that earlier ACCEPT rules cannot bypass the block list.
     lines += [f"-I {builtin} 1 -j {chain}" for builtin, chain in zip(BUILTIN_CHAINS, chains, strict=True)]
     lines.append("COMMIT")
@@ -231,10 +260,13 @@ def parse_status(verbose_rules: str, prefix: str, ip_version: int) -> list[Chain
         if ["-N", chain] not in lines:
             continue
 
-        drops = [tokens for tokens in lines if tokens[:2] == ["-A", chain] and tokens[-1] == "DROP"]
+        own = [tokens for tokens in lines if tokens[:2] == ["-A", chain]]
+        drops = [tokens for tokens in own if tokens[-1] == "DROP"]
         signatures = [tokens for tokens in drops if _tag(tokens) == SIGNATURES_TAG]
         limits = [tokens for tokens in drops if _tag(tokens) == CONNECTION_LIMIT_TAG]
         utp = [tokens for tokens in drops if _tag(tokens) == UTP_TAG]
+        # Rejected, not dropped.
+        tracker_names = [tokens for tokens in own if _tag(tokens) == TRACKER_NAMES_TAG]
         trackers = [tokens for tokens in drops if _tag(tokens) is None]
         statuses.append(
             ChainStatus(
@@ -246,6 +278,7 @@ def parse_status(verbose_rules: str, prefix: str, ip_version: int) -> list[Chain
                 signature_drops=_dropped_packets(signatures) if signatures else None,
                 connection_limit_drops=_dropped_packets(limits) if limits else None,
                 utp_drops=_dropped_packets(utp) if utp else None,
+                tracker_name_drops=_dropped_packets(tracker_names) if tracker_names else None,
             )
         )
 
@@ -285,10 +318,16 @@ def _restore(family: Family, script: str) -> None:
     _run([family.restore_command, "-w", "--noflush"], stdin=script)
 
 
-def apply_rules(prefix: str, rules: Sequence[TrackerRule], measures: Measures = NO_MEASURES) -> None:
+def apply_rules(
+    prefix: str,
+    rules: Sequence[TrackerRule],
+    measures: Measures = NO_MEASURES,
+    tracker_names: Sequence[TrackerName] = (),
+) -> None:
     """Replace any previously applied rules and measures with the given ones.
 
-    IPv4 and IPv6 are separate transactions, applied in that order.
+    IPv4 and IPv6 are separate transactions, applied in that order. The
+    tracker names apply to both.
     """
     families = managed_families()
     reason = _ipv6_unavailable_reason()
@@ -304,6 +343,7 @@ def apply_rules(prefix: str, rules: Sequence[TrackerRule], measures: Measures = 
             [rule for rule in rules if rule.ip_version == family.ip_version],
             measures,
             family.ip_version,
+            tracker_names,
         )
         for family in families
     ]

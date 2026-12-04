@@ -8,6 +8,7 @@ import pytest
 from torrent_tracker_blocker import blocklist, cli, sources
 from torrent_tracker_blocker.firewall import IPV4, IPV6, ChainStatus, Family, FirewallError
 from torrent_tracker_blocker.measures import NO_MEASURES, Measures, Scope
+from torrent_tracker_blocker.names import TrackerName
 from torrent_tracker_blocker.rules import TrackerRule
 from torrent_tracker_blocker.sources import SourceError
 
@@ -72,12 +73,21 @@ def applied_measures() -> list[Measures]:
 
 
 @pytest.fixture
-def applied(monkeypatch: pytest.MonkeyPatch, applied_measures: list[Measures]) -> Applied:
+def applied_names() -> list[list[TrackerName]]:
+    """The tracker names of every firewall update recorded by ``applied``."""
+    return []
+
+
+@pytest.fixture
+def applied(
+    monkeypatch: pytest.MonkeyPatch, applied_measures: list[Measures], applied_names: list[list[TrackerName]]
+) -> Applied:
     calls: Applied = []
 
-    def apply_rules(chain: str, rules: list[TrackerRule], measures: Measures) -> None:
+    def apply_rules(chain: str, rules: list[TrackerRule], measures: Measures, names: list[TrackerName]) -> None:
         calls.append((chain, rules))
         applied_measures.append(measures)
+        applied_names.append(names)
 
     monkeypatch.setattr(blocklist, "apply_rules", apply_rules)
     return calls
@@ -591,6 +601,7 @@ INVALID_CONFIGS = [
     '[connection_limit]\nscope = "forward"\n',
     '[signatures]\nscope = "everything"\n',
     '[utp]\nscope = "everything"\n',
+    '[tracker_names]\nscope = "everything"\n',
     "[connection_limit]\nmax_connections = 0\n",
     "[trackers]\nmerge = true\n",
     "[signatures\n",
@@ -663,6 +674,8 @@ def test_an_unusable_connection_limit_changes_nothing(
         ["--max-connections", "1.5"],
         ["--utp", "on"],
         ["--utp"],
+        ["--tracker-names", "on"],
+        ["--tracker-names"],
     ],
 )
 def test_an_unknown_measure_option_value_is_a_usage_error(
@@ -676,7 +689,9 @@ def test_an_unknown_measure_option_value_is_a_usage_error(
 
 
 @pytest.mark.parametrize("command", ["parse", "remove", "status"])
-@pytest.mark.parametrize("option", ["--signatures", "--connection-limit", "--max-connections", "--utp"])
+@pytest.mark.parametrize(
+    "option", ["--signatures", "--connection-limit", "--max-connections", "--utp", "--tracker-names"]
+)
 def test_commands_that_do_not_update_the_firewall_take_no_measure_options(command: str, option: str) -> None:
     with pytest.raises(SystemExit) as error:
         cli.main([command, option, "all"])
@@ -685,14 +700,22 @@ def test_commands_that_do_not_update_the_firewall_take_no_measure_options(comman
 
 
 def test_update_applies_the_measures_to_the_refreshed_rules(
-    blocklist_files: Path, applied: Applied, applied_measures: list[Measures]
+    blocklist_files: Path, applied: Applied, applied_measures: list[Measures], applied_names: list[list[TrackerName]]
 ) -> None:
+    (blocklist_files / "trackers.txt").write_text(
+        "http://tracker.example.com:6969/announce\nhttps://other.example.com:8443/announce\n"
+    )
     options = ["--signatures", "all", "--connection-limit", "forward", "--max-connections", "50", "--utp", "all"]
 
-    assert cli.main(["update", "-i", "trackers.txt", "-o", "state.csv", "-c", "vpn", *options]) == 0
-    assert (blocklist_files / "state.csv").read_text() == "tcp,6969,46.4.13.97\n"
-    assert applied == [("vpn", [TrackerRule("tcp", 6969, "46.4.13.97")])]
-    assert applied_measures == [Measures(Scope.ALL, Scope.FORWARD, 50, Scope.ALL)]
+    assert (
+        cli.main(["update", "-i", "trackers.txt", "-o", "state.csv", "-c", "vpn", *options, "--tracker-names", "all"])
+        == 0
+    )
+    assert (blocklist_files / "state.csv").read_text() == "tcp,6969,46.4.13.97\ntcp,8443,5.79.209.57\n"
+    assert (blocklist_files / "state.csv.names").read_text() == "other.example.com:8443\n"
+    assert applied == [("vpn", [TrackerRule("tcp", 6969, "46.4.13.97"), TrackerRule("tcp", 8443, "5.79.209.57")])]
+    assert applied_measures == [Measures(Scope.ALL, Scope.FORWARD, 50, Scope.ALL, Scope.ALL)]
+    assert applied_names == [[TrackerName("other.example.com", 8443)]]
 
 
 @pytest.mark.parametrize("command", FIREWALL_COMMANDS)
@@ -731,6 +754,116 @@ def test_the_utp_option_overrides_only_its_own_setting(
 
     assert cli.main([*FIREWALL_COMMANDS[command], *options]) == 0
     assert applied_measures == [Measures(Scope.FORWARD, Scope.ALL, 37, utp or configured)]
+
+
+@pytest.mark.parametrize("command", FIREWALL_COMMANDS)
+@pytest.mark.parametrize("configured", Scope)
+@pytest.mark.parametrize("tracker_names", [None, *Scope])
+def test_tracker_names_come_from_the_configuration_file_unless_the_option_overrides_them(
+    blocklist_files: Path,
+    default_config: Path,
+    applied: Applied,
+    applied_measures: list[Measures],
+    command: str,
+    configured: Scope,
+    tracker_names: Scope | None,
+) -> None:
+    (blocklist_files / "trackers.csv.names").write_text("tracker.example.com:443\n")
+    default_config.write_text(f'[utp]\nscope = "forward"\n[tracker_names]\nscope = "{configured}"\n')
+    options = [] if tracker_names is None else ["--tracker-names", tracker_names]
+
+    assert cli.main([*FIREWALL_COMMANDS[command], *options]) == 0
+    assert applied_measures == [Measures(utp=Scope.FORWARD, tracker_names=tracker_names or configured)]
+
+
+NAMED_TRACKERS = (
+    "https://cdn.example.com/announce\n"
+    "https://tracker.example.com:8443/announce\n"
+    "http://other.example.com:6969/announce\n"
+    "udp://dual.example.com:1337/announce\n"
+)
+
+
+def test_parse_writes_the_names_of_https_trackers_next_to_the_rule_file(workdir: Path) -> None:
+    (workdir / "trackers.txt").write_text(NAMED_TRACKERS)
+
+    assert cli.main(["parse", "-i", "trackers.txt", "-o", "out/rules.csv", "-w", *PROVIDER_RANGES]) == 0
+    assert "104.16.1.1" not in (workdir / "out/rules.csv").read_text()
+    # Unlike its address, the name of a tracker behind a whitelisted provider is still blocked.
+    assert (workdir / "out/rules.csv.names").read_text() == "cdn.example.com:443\ntracker.example.com:8443\n"
+
+
+@pytest.mark.parametrize(
+    ("merge", "names"), [([], "cdn.example.com:443\n"), (["--merge"], "cdn.example.com:443\nold.example.org:443\n")]
+)
+def test_parse_replaces_or_merges_the_names_like_the_rules(workdir: Path, merge: list[str], names: str) -> None:
+    (workdir / "trackers.txt").write_text("https://cdn.example.com/announce\n")
+    (workdir / "trackers.csv.names").write_text("old.example.org:443\n")
+
+    assert cli.main(["parse", "-i", "trackers.txt", *merge]) == 0
+    assert (workdir / "trackers.csv.names").read_text() == names
+
+
+def test_parse_merge_refuses_a_corrupt_previous_names_file(workdir: Path, caplog: pytest.LogCaptureFixture) -> None:
+    (workdir / "trackers.txt").write_text("https://cdn.example.com/announce\n")
+    (workdir / "trackers.csv").write_text("tcp,80,5.79.209.57\n")
+    (workdir / "trackers.csv.names").write_text("localhost:443\n")
+
+    assert cli.main(["parse", "-i", "trackers.txt", "--merge"]) == 1
+    assert (workdir / "trackers.csv").read_text() == "tcp,80,5.79.209.57\n"
+    assert (workdir / "trackers.csv.names").read_text() == "localhost:443\n"
+    assert "trackers.csv.names:1: " in caplog.text
+
+
+def test_parse_writes_no_names_when_nothing_resolves(workdir: Path, dns: dict[str, list[str]]) -> None:
+    dns["cdn.example.com"] = []
+    (workdir / "trackers.txt").write_text("https://cdn.example.com/announce\n")
+
+    assert cli.main(["parse", "-i", "trackers.txt"]) == 1
+    assert not (workdir / "trackers.csv.names").exists()
+
+
+@pytest.mark.parametrize("command", FIREWALL_COMMANDS)
+def test_tracker_names_need_no_names_file_while_they_are_off(
+    blocklist_files: Path, applied: Applied, applied_names: list[list[TrackerName]], command: str
+) -> None:
+    assert cli.main(FIREWALL_COMMANDS[command]) == 0
+    assert applied_names == [[]]
+
+
+@pytest.mark.parametrize("tracker_names", [Scope.FORWARD, Scope.ALL])
+def test_apply_blocks_the_names_of_the_names_file(
+    blocklist_files: Path, applied: Applied, applied_names: list[list[TrackerName]], tracker_names: Scope
+) -> None:
+    (blocklist_files / "trackers.csv.names").write_text("a.example.org:443\nb.example.org:8443\n")
+
+    assert cli.main(["apply", "-i", "trackers.csv", "--tracker-names", tracker_names]) == 0
+    assert applied_names == [[TrackerName("a.example.org", 443), TrackerName("b.example.org", 8443)]]
+
+
+def test_apply_warns_about_an_empty_names_file(
+    blocklist_files: Path, applied: Applied, applied_names: list[list[TrackerName]], caplog: pytest.LogCaptureFixture
+) -> None:
+    (blocklist_files / "trackers.csv.names").write_text("")
+
+    assert cli.main(["apply", "-i", "trackers.csv", "--tracker-names", "forward"]) == 0
+    assert applied_names == [[]]
+    assert "tracker_names blocks nothing" in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("content", "message"),
+    [(None, "trackers.csv.names not found"), ("tracker.example.org\n", "trackers.csv.names:1: ")],
+)
+def test_apply_without_a_usable_names_file_changes_nothing(
+    blocklist_files: Path, applied: Applied, caplog: pytest.LogCaptureFixture, content: str | None, message: str
+) -> None:
+    if content is not None:
+        (blocklist_files / "trackers.csv.names").write_text(content)
+
+    assert cli.main(["apply", "-i", "trackers.csv", "--tracker-names", "all"]) == 1
+    assert applied == []
+    assert message in caplog.text
 
 
 @pytest.mark.parametrize(
@@ -779,6 +912,20 @@ def test_status_reports_what_each_installed_measure_dropped(
     cli.main(["status", "-c", "vpn"])
 
     assert capsys.readouterr().out == line
+
+
+def test_status_reports_what_the_tracker_names_rejected(
+    firewall_state: dict[str, list[ChainStatus] | list[Family]], capsys: pytest.CaptureFixture[str]
+) -> None:
+    firewall_state["chains"] = [
+        ChainStatus(4, "vpn-forward", rules=87, dropped_packets=3, is_active=True, utp_drops=1, tracker_name_drops=5)
+    ]
+
+    cli.main(["status", "-c", "vpn"])
+
+    assert capsys.readouterr().out == (
+        "IPv4 vpn-forward: 87 rules, 3 packets dropped, 1 more by uTP, 5 more by tracker names\n"
+    )
 
 
 def test_status_puts_the_inactive_note_after_the_measures(

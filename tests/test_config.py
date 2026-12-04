@@ -34,20 +34,27 @@ def test_defaults_whitelist_nothing_and_enable_no_measure() -> None:
 
 @pytest.mark.parametrize(("signatures", "connection_limit"), SCOPE_COMBINATIONS)
 @pytest.mark.parametrize("max_connections", [1, 37, MAX_CONNECTIONS_CEILING])
-@pytest.mark.parametrize("utp", Scope)
+@pytest.mark.parametrize(("utp", "tracker_names"), SCOPE_COMBINATIONS)
 @pytest.mark.parametrize("whitelist", WHITELISTS)
 def test_load_config_reads_every_combination(
-    tmp_path: Path, signatures: Scope, connection_limit: Scope, max_connections: int, utp: Scope, whitelist: str
+    tmp_path: Path,
+    signatures: Scope,
+    connection_limit: Scope,
+    max_connections: int,
+    utp: Scope,
+    tracker_names: Scope,
+    whitelist: str,
 ) -> None:
     path = write_config(
         tmp_path,
         f'{whitelist}\n[signatures]\nscope = "{signatures}"\n\n'
         f'[connection_limit]\nscope = "{connection_limit}"\nmax_connections = {max_connections}\n\n'
-        f'[utp]\nscope = "{utp}"\n',
+        f'[utp]\nscope = "{utp}"\n\n[tracker_names]\nscope = "{tracker_names}"\n',
     )
 
     assert load_config(path) == Config(
-        whitelist=WHITELISTS[whitelist], measures=Measures(signatures, connection_limit, max_connections, utp)
+        whitelist=WHITELISTS[whitelist],
+        measures=Measures(signatures, connection_limit, max_connections, utp, tracker_names),
     )
 
 
@@ -67,6 +74,10 @@ def test_load_config_reads_every_combination(
         ('[utp]\nscope = "off"\n', NO_MEASURES),
         ('[utp]\nscope = "all"\n', Measures(utp=Scope.ALL)),
         ('utp = { scope = "forward" }\n', Measures(utp=Scope.FORWARD)),
+        ("[tracker_names]\n", NO_MEASURES),
+        ('[tracker_names]\nscope = "off"\n', NO_MEASURES),
+        ('[tracker_names]\nscope = "all"\n', Measures(tracker_names=Scope.ALL)),
+        ('tracker_names = { scope = "forward" }\n', Measures(tracker_names=Scope.FORWARD)),
     ],
 )
 def test_load_config_leaves_what_is_not_configured_at_its_default(
@@ -100,6 +111,10 @@ def test_load_config_leaves_what_is_not_configured_at_its_default(
         ("[utp]\nmax_connections = 5\n", r"unknown option 'max_connections' in \[utp\]"),
         ('[utp]\nscope = "on"\n', r"scope in \[utp\] must be .* not 'on'"),
         ("[utp]\nscope = true\n", r"scope in \[utp\] must be .* not True"),
+        ('[tracker-names]\nscope = "all"\n', "unknown section or option 'tracker-names'"),
+        ('tracker_names = "all"\n', r"'tracker_names' must be a section: \[tracker_names\]"),
+        ('[tracker_names]\nnames = ["tracker.example.org"]\n', r"unknown option 'names' in \[tracker_names\]"),
+        ('[tracker_names]\nscope = "on"\n', r"scope in \[tracker_names\] must be .* not 'on'"),
         ('[connection_limit]\nscope = "forward"\n', "connection_limit needs max_connections"),
         ('[connection_limit]\nscope = "all"\n', "connection_limit needs max_connections"),
         (

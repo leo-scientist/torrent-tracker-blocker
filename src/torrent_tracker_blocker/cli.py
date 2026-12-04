@@ -33,7 +33,7 @@ STATE_FILE = Path("/var/lib/torrent-tracker-blocker/trackers.csv")
 # Read when it exists, so that `update` and the restore at boot use the same settings.
 DEFAULT_CONFIG = Path("/etc/torrent-tracker-blocker/config.toml")
 # Command line options that override a measure setting of the configuration file.
-MEASURE_OPTIONS = ("signatures", "connection_limit", "max_connections", "utp")
+MEASURE_OPTIONS = ("signatures", "connection_limit", "max_connections", "utp", "tracker_names")
 # Public lists of working trackers, refreshed at least daily.
 DEFAULT_SOURCES = (
     "https://raw.githubusercontent.com/ngosang/trackerslist/master/trackers_all.txt",
@@ -103,6 +103,7 @@ def _measure_drops(status: ChainStatus) -> str:
         (status.signature_drops, "by signatures"),
         (status.connection_limit_drops, "by the connection limit"),
         (status.utp_drops, "by uTP"),
+        (status.tracker_name_drops, "by tracker names"),
     )
     return "".join(f", {dropped} more {label}" for dropped, label in measures if dropped is not None)
 
@@ -225,6 +226,14 @@ def _build_parser() -> argparse.ArgumentParser:
         choices=list(Scope),
         help="drop uTP connection requests, encrypted connections included: in forwarded traffic or in all "
         "of it, the traffic of this host included; overrides the configuration file",
+    )
+    measures.add_argument(
+        "--tracker-names",
+        type=Scope,
+        choices=list(Scope),
+        help="reset TLS connections to the host names of HTTPS trackers, which parse and update write next to "
+        "the rule file: forwarded ones or all, those opened by this host included; overrides the configuration "
+        "file",
     )
 
     update = commands.add_parser(

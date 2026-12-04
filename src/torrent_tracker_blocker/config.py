@@ -12,6 +12,7 @@ SECTIONS = {
     "signatures": ("scope",),
     "connection_limit": ("scope", "max_connections"),
     "utp": ("scope",),
+    "tracker_names": ("scope",),
 }
 
 
@@ -75,6 +76,7 @@ def _parse(document: dict[str, Any]) -> Config:
             connection_limit=_scope(connection_limit, "connection_limit"),
             max_connections=connection_limit.get("max_connections"),
             utp=_scope(sections.get("utp", {}), "utp"),
+            tracker_names=_scope(sections.get("tracker_names", {}), "tracker_names"),
         ),
     )
 

@@ -42,6 +42,8 @@ class Measures:
     max_connections: int | None = None
     # Drop uTP connection requests, whose header stays readable when the connection is encrypted.
     utp: Scope = Scope.OFF
+    # Reset TLS connections to the host name of an HTTPS tracker, whatever address it has.
+    tracker_names: Scope = Scope.OFF
 
     def __post_init__(self) -> None:
         if self.max_connections is None:

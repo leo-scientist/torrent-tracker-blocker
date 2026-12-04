@@ -68,9 +68,9 @@ Read these before relying on the tool:
 - `ip6tables` for IPv6. If it is not installed, or the kernel has no IPv6
   support, only IPv4 trackers are blocked and `update` says so in a warning.
 - For the [additional measures](#additional-measures), the `string`,
-  `length`, `connlimit`, `conntrack` and `comment` matches of iptables, which
-  stock distribution kernels provide. If one is missing, `update` fails and
-  changes nothing.
+  `length`, `connlimit`, `conntrack`, `connbytes` and `comment` matches and
+  the `REJECT` target of iptables, which stock distribution kernels provide.
+  If one is missing, `update` fails and changes nothing.
 
 On distributions that use nftables, `iptables` is the `iptables-nft` front
 end: the rules are stored in nftables (`table ip filter` and
@@ -102,6 +102,7 @@ sudo tracker-blocker update [-i SOURCE]... [-w [ADDRESSES ...]] [--allow-private
                              [--merge] [-o OUTPUT] [-c CHAIN] [--config FILE]
                              [--signatures SCOPE] [--connection-limit SCOPE]
                              [--max-connections N] [--utp SCOPE]
+                             [--tracker-names SCOPE]
 ```
 
 | Option | Meaning |
@@ -110,9 +111,9 @@ sudo tracker-blocker update [-i SOURCE]... [-w [ADDRESSES ...]] [--allow-private
 | `-w`, `--whitelist [ADDRESSES ...]` | Addresses that must never be blocked, see [Whitelist](#whitelist). Repeatable. |
 | `--allow-private` | Accept private addresses from local files, see [Safety](#safety). |
 | `-m`, `--merge` | Add the new rules to the existing rule file instead of replacing it. |
-| `-o`, `--output OUTPUT` | Rule file to write (default `/var/lib/torrent-tracker-blocker/trackers.csv`). |
+| `-o`, `--output OUTPUT` | Rule file to write (default `/var/lib/torrent-tracker-blocker/trackers.csv`), with the [names file](#names-file-format) `OUTPUT.names` next to it. |
 | `--config FILE` | [Configuration file](#configuration) to read instead of the default one. |
-| `--signatures`, `--connection-limit`, `--max-connections`, `--utp` | See [Additional measures](#additional-measures). |
+| `--signatures`, `--connection-limit`, `--max-connections`, `--utp`, `--tracker-names` | See [Additional measures](#additional-measures). |
 
 **Sources.** Without `-i` two public lists are used, both refreshed at least
 daily:
@@ -124,20 +125,22 @@ A tracker list has one URL per line; `http`, `https` and `udp` URLs are
 supported, and a missing port defaults to 80 (443 for `https`). Every IPv4
 and IPv6 address of a host becomes a rule. Lines that cannot be parsed, hosts that do
 not resolve and addresses that must not be blocked are skipped with a warning.
+The host names of the `https` trackers also go into the
+[names file](#names-file-format), for the `tracker_names` measure.
 To add your own trackers, pass the public lists and your file together:
 `-i https://... -i /etc/torrent-tracker-blocker/trackers.txt`.
 
 **Replace or merge.** By default the rule file is replaced, so trackers that
 moved or died are unblocked on the next run. With `--merge` the previous rules
-are kept and the new ones added. Merging survives lists and DNS that fluctuate
+and names are kept and the new ones added. Merging survives lists and DNS that fluctuate
 between runs, but nothing is ever removed: stale addresses pile up and
 eventually block whoever owns them next. Delete the file from time to time if
 you use it.
 
 **Failures.** If a list cannot be downloaded, the whitelist or the
 configuration is invalid, or nothing can be blocked (for example because DNS
-is down), the command fails and leaves both the rule file and the firewall as
-they were.
+is down), the command fails and leaves the rule file, the names file and the
+firewall as they were.
 
 ### status
 
@@ -158,7 +161,7 @@ A chain with [additional measures](#additional-measures) also shows what each
 of them dropped:
 
 ```
-IPv4 tracker-blocker-forward: 80 rules, 340 packets dropped, 1200 more by signatures, 15 more by the connection limit, 30 more by uTP
+IPv4 tracker-blocker-forward: 80 rules, 340 packets dropped, 1200 more by signatures, 15 more by the connection limit, 30 more by uTP, 4 more by tracker names
 ```
 
 ### parse and apply
@@ -172,10 +175,14 @@ tracker-blocker parse [-i SOURCE]... [-w [ADDRESSES ...]] [--allow-private] [--m
 sudo tracker-blocker apply -i trackers.csv [--allow-private] [-c CHAIN] [--config FILE]
                            [--signatures SCOPE] [--connection-limit SCOPE]
                            [--max-connections N] [--utp SCOPE]
+                           [--tracker-names SCOPE]
 ```
 
 The whitelist belongs to `parse`: it decides what gets into the rule file. The
 additional measures belong to `apply`: they are firewall rules of their own.
+`parse` always writes the names file next to the rule file; `apply` reads it
+only when `tracker_names` is on, and then fails, changing nothing, if it is
+missing or invalid. Copy both files when you build them on another machine.
 
 `apply` creates the chains `CHAIN-input`, `CHAIN-output` and `CHAIN-forward`
 in both iptables and ip6tables, fills them with `DROP` rules for the trackers
@@ -215,6 +222,9 @@ max_connections = 200
 
 [utp]
 scope = "forward"
+
+[tracker_names]
+scope = "forward"
 ```
 
 | Setting | Command line | Values | Default |
@@ -224,6 +234,7 @@ scope = "forward"
 | `scope` in `[connection_limit]` | `--connection-limit` | `"off"`, `"forward"` or `"all"`. | `"off"` |
 | `max_connections` in `[connection_limit]` | `--max-connections` | A whole number from 1 to 4294967295. | None: it must be set once the limit is on. |
 | `scope` in `[utp]` | `--utp` | `"off"`, `"forward"` or `"all"`. | `"off"` |
+| `scope` in `[tracker_names]` | `--tracker-names` | `"off"`, `"forward"` or `"all"`. | `"off"` |
 
 To create the file and put it into effect:
 
@@ -281,7 +292,9 @@ configured one, and without a value it whitelists nothing.
 The whitelist is applied when the rule file is written, so `apply` loads a
 rule file as it is. It only decides which addresses get a tracker rule: the
 additional measures recognise BitTorrent by what a packet contains, not by
-where it goes.
+where it goes. That includes `tracker_names`: the names file is never
+whitelisted, so a tracker behind a whitelisted provider can still be blocked
+by its name, without cutting off the other sites on its address.
 
 ## Additional measures
 
@@ -294,6 +307,7 @@ too, so they are off until you enable them.
 | `signatures` | Unencrypted BitTorrent packets, wherever they go: peer handshakes (TCP and uTP), DHT queries and responses, connection requests to UDP trackers and announces to HTTP trackers. | The start of every packet is searched, which takes CPU time on a busy gateway. Another program's packet that happens to begin with the same bytes is dropped as well. Encrypted peer connections and HTTPS trackers are not seen. |
 | `connection_limit` | New connections of an address that already has more than `max_connections` open, counting every protocol together. | It slows torrents down instead of blocking them, and it slows down everything else that opens many connections at once: several devices behind one address, download managers, crawlers. |
 | `utp` | Requests to open a uTP connection, the UDP transport that clients prefer between peers. Encrypted connections are caught too: the encryption starts inside the connection, after the request. | Another program's UDP packet that carries exactly 20 bytes starting with `41 00` is dropped as well. Clients do not give up: libtorrent, for one, falls back to TCP with encryption once uTP fails, so this pushes torrents onto TCP rather than stopping them. Only the `signatures` see the TCP connections that follow, and only the unencrypted ones. |
+| `tracker_names` | Connections to HTTPS trackers, recognised by the host name that the client sends in clear when it opens the connection (TLS SNI), on the port of the tracker's URL. They are reset rather than dropped, so that the client gives up at once. The names come from the [names file](#names-file-format), whatever addresses they resolve to. | Everything else on the tracker's host name and port is cut off as well, such as a website on `https://tracker.example.org/`. The first five packets the client sends in every connection to one of these ports, usually 443, are searched once per name, which takes CPU time on a busy gateway. Connections that do not show the name are not seen: those with Encrypted Client Hello (ECH), and HTTP/3, whose first message travels encrypted over QUIC. Nor is a name that is split between two TCP segments, which happens in about 3% of Chromium's connections. |
 
 Each measure has a `scope`:
 
@@ -301,7 +315,7 @@ Each measure has a `scope`:
 |---|---|
 | `off` | None; the default. |
 | `forward` | Only what the host forwards for others, such as the clients of a VPN server. The host's own traffic is left alone. |
-| `all` | Forwarded traffic and the host itself: signatures and uTP requests in the packets it sends and receives, the limit for the connections it opens. Connections that others open to the host are never limited, so a server running on it keeps its clients. |
+| `all` | Forwarded traffic and the host itself: signatures and uTP requests in the packets it sends and receives, the limit and the tracker names for the connections it opens. Connections that others open to the host are never limited, so a server running on it keeps its clients. |
 
 Details worth knowing:
 
@@ -312,14 +326,19 @@ Details worth knowing:
   client hundreds. Enabling the limit without it is an error.
 - Traffic between the host and its own addresses is exempt from every measure.
 - The measures cover IPv4 and IPv6 alike.
+- `tracker_names` only covers trackers whose URL starts with `https://`: the
+  clients of `http` and `udp` trackers send no name, and those trackers are
+  blocked by their addresses. It adds one rule per name to each of its
+  chains; the public lists have about 20 such names.
 - `status` shows what each measure dropped, which helps to see whether it
   earns its cost before and after you enable it. It recognises the rules of a
   measure by their comment, `tracker-blocker:signatures`,
-  `tracker-blocker:connection_limit` or `tracker-blocker:utp`, which
-  `iptables -S` shows as well.
+  `tracker-blocker:connection_limit`, `tracker-blocker:utp` or
+  `tracker-blocker:tracker_names`, which `iptables -S` shows as well.
 
 On the command line: `--signatures SCOPE`, `--connection-limit SCOPE`,
-`--max-connections N` and `--utp SCOPE`, accepted by `update` and `apply`.
+`--max-connections N`, `--utp SCOPE` and `--tracker-names SCOPE`, accepted by
+`update` and `apply`.
 
 ## Automatic updates
 
@@ -328,7 +347,7 @@ The units in [`systemd/`](systemd) are installed in the quick start:
 | Unit | Purpose |
 |---|---|
 | `tracker-blocker-update.timer` | Runs `tracker-blocker update --quiet` once a day. |
-| `tracker-blocker-restore.service` | Loads the saved rule file at boot, because iptables rules do not survive a reboot. |
+| `tracker-blocker-restore.service` | Loads the saved rule file (and the names file next to it) at boot, because iptables rules do not survive a reboot. |
 
 Both units read the [configuration file](#configuration), so the whitelist
 and the additional measures are set there. For the other options, for example
@@ -379,7 +398,12 @@ What a list can still do: block any *other* public address and port. A hostile
 entry such as `udp://8.8.8.8:53` would block that DNS resolver for the host
 and for forwarded clients. Put the addresses the host depends on (DNS
 resolvers, monitoring, your own services) on the [whitelist](#whitelist), and
-only add sources you trust.
+only add sources you trust. With `tracker_names` on, a list can also cut off
+any HTTPS site by naming it, such as `https://www.example.com/announce`, and
+the whitelist does not prevent that. Host names are checked before they get
+anywhere near the firewall: only valid lowercase ASCII names with at least
+two labels are written to the names file, never an IP address, and `apply`
+refuses a names file with anything else in it.
 
 **Whitelists.** A whitelist can only take addresses off the block list, never
 add to it. The worst a downloaded one can do is to name so much that fewer
@@ -415,6 +439,23 @@ udp,6969,2a01:4f8:c17:8f74::2
 
 `apply` rejects the whole file if any row is invalid.
 
+### Names file format
+
+Next to the rule file, under its name with `.names` added
+(`trackers.csv.names`): the host name and port of each `https` tracker, one
+per line, sorted:
+
+```
+tracker.example.org:443
+tracker.example.net:8443
+```
+
+A host name is lowercase ASCII (an internationalised name in its `xn--`
+form) with at least two labels and at most 125 characters, the longest name
+the kernel's `string` match can take. `parse` skips the names that do not
+qualify with a warning; `apply` rejects the whole file if any line is
+invalid. The file is only read when `tracker_names` is on.
+
 ## Development
 
 ```sh
@@ -438,6 +479,7 @@ src/torrent_tracker_blocker/
 ├── measures.py   optional measures and their scopes
 ├── sources.py    read lists from files and https:// URLs
 ├── parser.py     tracker URLs -> rules (DNS resolution)
+├── names.py      host names of HTTPS trackers and the names file
 ├── rules.py      rule model, validation and CSV I/O
 └── firewall.py   iptables-restore scripts and chain status
 systemd/          units for daily updates and restoring rules at boot
