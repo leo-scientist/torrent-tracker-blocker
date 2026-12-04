@@ -34,18 +34,20 @@ def test_defaults_whitelist_nothing_and_enable_no_measure() -> None:
 
 @pytest.mark.parametrize(("signatures", "connection_limit"), SCOPE_COMBINATIONS)
 @pytest.mark.parametrize("max_connections", [1, 37, MAX_CONNECTIONS_CEILING])
+@pytest.mark.parametrize("utp", Scope)
 @pytest.mark.parametrize("whitelist", WHITELISTS)
 def test_load_config_reads_every_combination(
-    tmp_path: Path, signatures: Scope, connection_limit: Scope, max_connections: int, whitelist: str
+    tmp_path: Path, signatures: Scope, connection_limit: Scope, max_connections: int, utp: Scope, whitelist: str
 ) -> None:
     path = write_config(
         tmp_path,
         f'{whitelist}\n[signatures]\nscope = "{signatures}"\n\n'
-        f'[connection_limit]\nscope = "{connection_limit}"\nmax_connections = {max_connections}\n',
+        f'[connection_limit]\nscope = "{connection_limit}"\nmax_connections = {max_connections}\n\n'
+        f'[utp]\nscope = "{utp}"\n',
     )
 
     assert load_config(path) == Config(
-        whitelist=WHITELISTS[whitelist], measures=Measures(signatures, connection_limit, max_connections)
+        whitelist=WHITELISTS[whitelist], measures=Measures(signatures, connection_limit, max_connections, utp)
     )
 
 
@@ -61,6 +63,10 @@ def test_load_config_reads_every_combination(
         ('[connection_limit]\nscope = "all"\nmax_connections = 5\n', Measures(Scope.OFF, Scope.ALL, 5)),
         ("[connection_limit]\nmax_connections = 50\n", Measures(max_connections=50)),
         ('connection_limit = { scope = "forward", max_connections = 9 }\n', Measures(Scope.OFF, Scope.FORWARD, 9)),
+        ("[utp]\n", NO_MEASURES),
+        ('[utp]\nscope = "off"\n', NO_MEASURES),
+        ('[utp]\nscope = "all"\n', Measures(utp=Scope.ALL)),
+        ('utp = { scope = "forward" }\n', Measures(utp=Scope.FORWARD)),
     ],
 )
 def test_load_config_leaves_what_is_not_configured_at_its_default(
@@ -89,6 +95,11 @@ def test_load_config_leaves_what_is_not_configured_at_its_default(
         ("[signatures]\nscope = 1\n", r"scope in \[signatures\] must be .* not 1"),
         ('[signatures]\nscope = ["all"]\n', r"scope in \[signatures\] must be"),
         ('[connection_limit]\nscope = "on"\n', r"scope in \[connection_limit\] must be .* not 'on'"),
+        ('[uTP]\nscope = "all"\n', "unknown section or option 'uTP'"),
+        ('utp = "all"\n', r"'utp' must be a section: \[utp\]"),
+        ("[utp]\nmax_connections = 5\n", r"unknown option 'max_connections' in \[utp\]"),
+        ('[utp]\nscope = "on"\n', r"scope in \[utp\] must be .* not 'on'"),
+        ("[utp]\nscope = true\n", r"scope in \[utp\] must be .* not True"),
         ('[connection_limit]\nscope = "forward"\n', "connection_limit needs max_connections"),
         ('[connection_limit]\nscope = "all"\n', "connection_limit needs max_connections"),
         (

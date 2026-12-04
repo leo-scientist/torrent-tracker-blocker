@@ -590,6 +590,7 @@ def test_each_command_line_option_overrides_only_its_own_setting(
 INVALID_CONFIGS = [
     '[connection_limit]\nscope = "forward"\n',
     '[signatures]\nscope = "everything"\n',
+    '[utp]\nscope = "everything"\n',
     "[connection_limit]\nmax_connections = 0\n",
     "[trackers]\nmerge = true\n",
     "[signatures\n",
@@ -660,6 +661,8 @@ def test_an_unusable_connection_limit_changes_nothing(
         ["--connection-limit"],
         ["--max-connections", "many"],
         ["--max-connections", "1.5"],
+        ["--utp", "on"],
+        ["--utp"],
     ],
 )
 def test_an_unknown_measure_option_value_is_a_usage_error(
@@ -673,7 +676,7 @@ def test_an_unknown_measure_option_value_is_a_usage_error(
 
 
 @pytest.mark.parametrize("command", ["parse", "remove", "status"])
-@pytest.mark.parametrize("option", ["--signatures", "--connection-limit", "--max-connections"])
+@pytest.mark.parametrize("option", ["--signatures", "--connection-limit", "--max-connections", "--utp"])
 def test_commands_that_do_not_update_the_firewall_take_no_measure_options(command: str, option: str) -> None:
     with pytest.raises(SystemExit) as error:
         cli.main([command, option, "all"])
@@ -684,24 +687,71 @@ def test_commands_that_do_not_update_the_firewall_take_no_measure_options(comman
 def test_update_applies_the_measures_to_the_refreshed_rules(
     blocklist_files: Path, applied: Applied, applied_measures: list[Measures]
 ) -> None:
-    options = ["--signatures", "all", "--connection-limit", "forward", "--max-connections", "50", "-c", "vpn"]
+    options = ["--signatures", "all", "--connection-limit", "forward", "--max-connections", "50", "--utp", "all"]
 
-    assert cli.main(["update", "-i", "trackers.txt", "-o", "state.csv", *options]) == 0
+    assert cli.main(["update", "-i", "trackers.txt", "-o", "state.csv", "-c", "vpn", *options]) == 0
     assert (blocklist_files / "state.csv").read_text() == "tcp,6969,46.4.13.97\n"
     assert applied == [("vpn", [TrackerRule("tcp", 6969, "46.4.13.97")])]
-    assert applied_measures == [Measures(Scope.ALL, Scope.FORWARD, 50)]
+    assert applied_measures == [Measures(Scope.ALL, Scope.FORWARD, 50, Scope.ALL)]
+
+
+@pytest.mark.parametrize("command", FIREWALL_COMMANDS)
+@pytest.mark.parametrize("utp", Scope)
+def test_utp_comes_from_the_configuration_file(
+    blocklist_files: Path,
+    default_config: Path,
+    applied: Applied,
+    applied_measures: list[Measures],
+    command: str,
+    utp: Scope,
+) -> None:
+    default_config.write_text(f'[utp]\nscope = "{utp}"\n')
+
+    assert cli.main(FIREWALL_COMMANDS[command]) == 0
+    assert applied_measures == [Measures(utp=utp)]
+
+
+@pytest.mark.parametrize("command", FIREWALL_COMMANDS)
+@pytest.mark.parametrize("configured", Scope)
+@pytest.mark.parametrize("utp", [None, *Scope])
+def test_the_utp_option_overrides_only_its_own_setting(
+    blocklist_files: Path,
+    default_config: Path,
+    applied: Applied,
+    applied_measures: list[Measures],
+    command: str,
+    configured: Scope,
+    utp: Scope | None,
+) -> None:
+    default_config.write_text(
+        '[signatures]\nscope = "forward"\n[connection_limit]\nscope = "all"\nmax_connections = 37\n'
+        f'[utp]\nscope = "{configured}"\n'
+    )
+    options = [] if utp is None else ["--utp", utp]
+
+    assert cli.main([*FIREWALL_COMMANDS[command], *options]) == 0
+    assert applied_measures == [Measures(Scope.FORWARD, Scope.ALL, 37, utp or configured)]
 
 
 @pytest.mark.parametrize(
-    ("signature_drops", "connection_limit_drops", "line"),
+    ("signature_drops", "connection_limit_drops", "utp_drops", "line"),
     [
-        (None, None, "IPv4 vpn-forward: 87 rules, 3 packets dropped\n"),
-        (40, None, "IPv4 vpn-forward: 87 rules, 3 packets dropped, 40 more by signatures\n"),
-        (None, 0, "IPv4 vpn-forward: 87 rules, 3 packets dropped, 0 more by the connection limit\n"),
+        (None, None, None, "IPv4 vpn-forward: 87 rules, 3 packets dropped\n"),
+        (40, None, None, "IPv4 vpn-forward: 87 rules, 3 packets dropped, 40 more by signatures\n"),
+        (None, 0, None, "IPv4 vpn-forward: 87 rules, 3 packets dropped, 0 more by the connection limit\n"),
+        (None, None, 8, "IPv4 vpn-forward: 87 rules, 3 packets dropped, 8 more by uTP\n"),
         (
             0,
             15,
+            None,
             "IPv4 vpn-forward: 87 rules, 3 packets dropped, 0 more by signatures, 15 more by the connection limit\n",
+        ),
+        (
+            1,
+            2,
+            3,
+            "IPv4 vpn-forward: 87 rules, 3 packets dropped, 1 more by signatures, 2 more by the connection limit, "
+            "3 more by uTP\n",
         ),
     ],
 )
@@ -710,6 +760,7 @@ def test_status_reports_what_each_installed_measure_dropped(
     capsys: pytest.CaptureFixture[str],
     signature_drops: int | None,
     connection_limit_drops: int | None,
+    utp_drops: int | None,
     line: str,
 ) -> None:
     firewall_state["chains"] = [
@@ -721,6 +772,7 @@ def test_status_reports_what_each_installed_measure_dropped(
             is_active=True,
             signature_drops=signature_drops,
             connection_limit_drops=connection_limit_drops,
+            utp_drops=utp_drops,
         )
     ]
 

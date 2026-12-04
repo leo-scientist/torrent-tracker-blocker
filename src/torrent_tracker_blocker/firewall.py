@@ -43,6 +43,16 @@ SIGNATURE_MATCHES = (
     # Announce to an HTTP tracker, wherever the parameter stands in the URL.
     '-p tcp -m string --string "info_hash=" --algo kmp --to 512',
 )
+# uTP connection request (ST_SYN): a UDP payload of exactly 20 bytes, a header without extensions,
+# that starts with type 4, version 1 and no extension. The offsets count from the IP header, so each
+# IP version has its own rule: the payload starts at 20 + 8 = 28 (IPv4 without options) or 40 + 8 = 48.
+# The zero timestamp difference and ack number of the captured SYNs are not required: next to the
+# exact length they would hardly prevent a false positive, and clients that were not captured might
+# fill them in.
+UTP_MATCHES = {
+    4: '-p udp -m length --length 48 -m string --hex-string "|4100|" --algo bm --from 28 --to 30',
+    6: '-p udp -m length --length 68 -m string --hex-string "|4100|" --algo bm --from 48 --to 50',
+}
 # Only connections that are being opened are counted against the limit and dropped: the ones
 # that are already established keep working. The limit is per source address.
 CONNECTION_LIMIT_MATCH = "-m conntrack --ctstate NEW -m connlimit --connlimit-above {limit} --connlimit-saddr"
@@ -51,6 +61,7 @@ CONNECTION_LIMIT_MATCH = "-m conntrack --ctstate NEW -m connlimit --connlimit-ab
 # chains are searched for it, so the tag needs no chain prefix.
 SIGNATURES_TAG = "tracker-blocker:signatures"
 CONNECTION_LIMIT_TAG = "tracker-blocker:connection_limit"
+UTP_TAG = "tracker-blocker:utp"
 # The chains of the host itself that a measure covers when its scope is not limited to forwarded
 # traffic. Connections are limited where they are opened from, so not in INPUT: a limit there
 # would cap how many clients a server on this host can have.
@@ -88,6 +99,7 @@ class ChainStatus:
     # Packets dropped by each optional measure; None when the chain does not have it.
     signature_drops: int | None = None
     connection_limit_drops: int | None = None
+    utp_drops: int | None = None
 
 
 def chain_name(prefix: str, builtin: str) -> str:
@@ -131,7 +143,7 @@ def _measure_drop(chain: str, match: str, tag: str) -> str:
     return f'-A {chain} {match} -m comment --comment "{tag}" -j DROP'
 
 
-def _measure_commands(prefix: str, measures: Measures) -> list[str]:
+def _measure_commands(prefix: str, measures: Measures, ip_version: int) -> list[str]:
     commands = [
         _measure_drop(chain, match, SIGNATURES_TAG)
         for chain in _measure_chains(prefix, measures.signatures, SIGNATURE_HOST_CHAINS)
@@ -142,17 +154,26 @@ def _measure_commands(prefix: str, measures: Measures) -> list[str]:
         _measure_drop(chain, limit, CONNECTION_LIMIT_TAG)
         for chain in _measure_chains(prefix, measures.connection_limit, CONNECTION_LIMIT_HOST_CHAINS)
     ]
+    commands += [
+        _measure_drop(chain, UTP_MATCHES[ip_version], UTP_TAG)
+        for chain in _measure_chains(prefix, measures.utp, SIGNATURE_HOST_CHAINS)
+    ]
 
     return commands
 
 
 def build_apply_script(
-    current_rules: str, prefix: str, rules: Sequence[TrackerRule], measures: Measures = NO_MEASURES
+    current_rules: str,
+    prefix: str,
+    rules: Sequence[TrackerRule],
+    measures: Measures = NO_MEASURES,
+    ip_version: int = IPV4.ip_version,
 ) -> str:
     """Build iptables-restore input that replaces our chains with the given rules and measures.
 
-    ``current_rules`` is the output of ``iptables -S``. The same script works
-    for ip6tables when the rules are IPv6 ones.
+    The script is for the firewall of ``ip_version``: ``current_rules`` is the
+    output of its ``iptables -S`` or ``ip6tables -S``, and the rules are of
+    that version.
     """
     chains = _own_chains(prefix)
     lines = ["*filter"]
@@ -168,7 +189,7 @@ def build_apply_script(
     for builtin, chain in zip(BUILTIN_CHAINS, chains, strict=True):
         lines += [_drop_command(builtin, chain, rule) for rule in rules]
 
-    lines += _measure_commands(prefix, measures)
+    lines += _measure_commands(prefix, measures, ip_version)
     # Jumps go first so that earlier ACCEPT rules cannot bypass the block list.
     lines += [f"-I {builtin} 1 -j {chain}" for builtin, chain in zip(BUILTIN_CHAINS, chains, strict=True)]
     lines.append("COMMIT")
@@ -213,6 +234,7 @@ def parse_status(verbose_rules: str, prefix: str, ip_version: int) -> list[Chain
         drops = [tokens for tokens in lines if tokens[:2] == ["-A", chain] and tokens[-1] == "DROP"]
         signatures = [tokens for tokens in drops if _tag(tokens) == SIGNATURES_TAG]
         limits = [tokens for tokens in drops if _tag(tokens) == CONNECTION_LIMIT_TAG]
+        utp = [tokens for tokens in drops if _tag(tokens) == UTP_TAG]
         trackers = [tokens for tokens in drops if _tag(tokens) is None]
         statuses.append(
             ChainStatus(
@@ -223,6 +245,7 @@ def parse_status(verbose_rules: str, prefix: str, ip_version: int) -> list[Chain
                 is_active=any(tokens[:2] == ["-A", builtin] and tokens[-2:] == ["-j", chain] for tokens in lines),
                 signature_drops=_dropped_packets(signatures) if signatures else None,
                 connection_limit_drops=_dropped_packets(limits) if limits else None,
+                utp_drops=_dropped_packets(utp) if utp else None,
             )
         )
 
@@ -280,6 +303,7 @@ def apply_rules(prefix: str, rules: Sequence[TrackerRule], measures: Measures = 
             prefix,
             [rule for rule in rules if rule.ip_version == family.ip_version],
             measures,
+            family.ip_version,
         )
         for family in families
     ]

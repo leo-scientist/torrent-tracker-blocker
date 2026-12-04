@@ -49,8 +49,8 @@ Read these before relying on the tool:
 - **Trackers only, unless you ask for more.** Clients can still find peers
   through DHT, PEX and trackers that are not on the lists. The
   [additional measures](#additional-measures) close part of that gap, but
-  encrypted BitTorrent traffic stays invisible to them. All of this makes
-  torrenting harder, not impossible.
+  encrypted BitTorrent connections over TCP stay invisible to them. All of
+  this makes torrenting harder, not impossible.
 - **Shared addresses are blocked too.** About one in seven of the listed
   trackers sits behind a content delivery network such as Cloudflare, on an
   address that a huge number of unrelated sites share. Blocking it cuts those
@@ -68,8 +68,8 @@ Read these before relying on the tool:
 - `ip6tables` for IPv6. If it is not installed, or the kernel has no IPv6
   support, only IPv4 trackers are blocked and `update` says so in a warning.
 - For the [additional measures](#additional-measures), the `string`,
-  `connlimit`, `conntrack` and `comment` matches of iptables, which stock
-  distribution kernels provide. If one is missing, `update` fails and
+  `length`, `connlimit`, `conntrack` and `comment` matches of iptables, which
+  stock distribution kernels provide. If one is missing, `update` fails and
   changes nothing.
 
 On distributions that use nftables, `iptables` is the `iptables-nft` front
@@ -101,7 +101,7 @@ accept `-c`/`--chain CHAIN` to use chains other than `tracker-blocker-*`.
 sudo tracker-blocker update [-i SOURCE]... [-w [ADDRESSES ...]] [--allow-private]
                              [--merge] [-o OUTPUT] [-c CHAIN] [--config FILE]
                              [--signatures SCOPE] [--connection-limit SCOPE]
-                             [--max-connections N]
+                             [--max-connections N] [--utp SCOPE]
 ```
 
 | Option | Meaning |
@@ -112,7 +112,7 @@ sudo tracker-blocker update [-i SOURCE]... [-w [ADDRESSES ...]] [--allow-private
 | `-m`, `--merge` | Add the new rules to the existing rule file instead of replacing it. |
 | `-o`, `--output OUTPUT` | Rule file to write (default `/var/lib/torrent-tracker-blocker/trackers.csv`). |
 | `--config FILE` | [Configuration file](#configuration) to read instead of the default one. |
-| `--signatures`, `--connection-limit`, `--max-connections` | See [Additional measures](#additional-measures). |
+| `--signatures`, `--connection-limit`, `--max-connections`, `--utp` | See [Additional measures](#additional-measures). |
 
 **Sources.** Without `-i` two public lists are used, both refreshed at least
 daily:
@@ -158,7 +158,7 @@ A chain with [additional measures](#additional-measures) also shows what each
 of them dropped:
 
 ```
-IPv4 tracker-blocker-forward: 80 rules, 340 packets dropped, 1200 more by signatures, 15 more by the connection limit
+IPv4 tracker-blocker-forward: 80 rules, 340 packets dropped, 1200 more by signatures, 15 more by the connection limit, 30 more by uTP
 ```
 
 ### parse and apply
@@ -171,7 +171,7 @@ tracker-blocker parse [-i SOURCE]... [-w [ADDRESSES ...]] [--allow-private] [--m
                       [-o trackers.csv] [--config FILE]
 sudo tracker-blocker apply -i trackers.csv [--allow-private] [-c CHAIN] [--config FILE]
                            [--signatures SCOPE] [--connection-limit SCOPE]
-                           [--max-connections N]
+                           [--max-connections N] [--utp SCOPE]
 ```
 
 The whitelist belongs to `parse`: it decides what gets into the rule file. The
@@ -212,6 +212,9 @@ scope = "forward"
 [connection_limit]
 scope = "forward"
 max_connections = 200
+
+[utp]
+scope = "forward"
 ```
 
 | Setting | Command line | Values | Default |
@@ -220,6 +223,7 @@ max_connections = 200
 | `scope` in `[signatures]` | `--signatures` | `"off"`, `"forward"` or `"all"`, see [Additional measures](#additional-measures). | `"off"` |
 | `scope` in `[connection_limit]` | `--connection-limit` | `"off"`, `"forward"` or `"all"`. | `"off"` |
 | `max_connections` in `[connection_limit]` | `--max-connections` | A whole number from 1 to 4294967295. | None: it must be set once the limit is on. |
+| `scope` in `[utp]` | `--utp` | `"off"`, `"forward"` or `"all"`. | `"off"` |
 
 To create the file and put it into effect:
 
@@ -289,6 +293,7 @@ too, so they are off until you enable them.
 |---|---|---|
 | `signatures` | Unencrypted BitTorrent packets, wherever they go: peer handshakes (TCP and uTP), DHT queries and responses, connection requests to UDP trackers and announces to HTTP trackers. | The start of every packet is searched, which takes CPU time on a busy gateway. Another program's packet that happens to begin with the same bytes is dropped as well. Encrypted peer connections and HTTPS trackers are not seen. |
 | `connection_limit` | New connections of an address that already has more than `max_connections` open, counting every protocol together. | It slows torrents down instead of blocking them, and it slows down everything else that opens many connections at once: several devices behind one address, download managers, crawlers. |
+| `utp` | Requests to open a uTP connection, the UDP transport that clients prefer between peers. Encrypted connections are caught too: the encryption starts inside the connection, after the request. | Another program's UDP packet that carries exactly 20 bytes starting with `41 00` is dropped as well. Clients do not give up: libtorrent, for one, falls back to TCP with encryption once uTP fails, so this pushes torrents onto TCP rather than stopping them. Only the `signatures` see the TCP connections that follow, and only the unencrypted ones. |
 
 Each measure has a `scope`:
 
@@ -296,7 +301,7 @@ Each measure has a `scope`:
 |---|---|
 | `off` | None; the default. |
 | `forward` | Only what the host forwards for others, such as the clients of a VPN server. The host's own traffic is left alone. |
-| `all` | Forwarded traffic and the host itself: signatures in the packets it sends and receives, the limit for the connections it opens. Connections that others open to the host are never limited, so a server running on it keeps its clients. |
+| `all` | Forwarded traffic and the host itself: signatures and uTP requests in the packets it sends and receives, the limit for the connections it opens. Connections that others open to the host are never limited, so a server running on it keeps its clients. |
 
 Details worth knowing:
 
@@ -309,11 +314,12 @@ Details worth knowing:
 - The measures cover IPv4 and IPv6 alike.
 - `status` shows what each measure dropped, which helps to see whether it
   earns its cost before and after you enable it. It recognises the rules of a
-  measure by their comment, `tracker-blocker:signatures` or
-  `tracker-blocker:connection_limit`, which `iptables -S` shows as well.
+  measure by their comment, `tracker-blocker:signatures`,
+  `tracker-blocker:connection_limit` or `tracker-blocker:utp`, which
+  `iptables -S` shows as well.
 
-On the command line: `--signatures SCOPE`, `--connection-limit SCOPE` and
-`--max-connections N`, accepted by `update` and `apply`.
+On the command line: `--signatures SCOPE`, `--connection-limit SCOPE`,
+`--max-connections N` and `--utp SCOPE`, accepted by `update` and `apply`.
 
 ## Automatic updates
 

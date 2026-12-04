@@ -198,6 +198,7 @@ def test_remove_restores_the_original_firewall() -> None:
 
 
 SCOPE_COMBINATIONS = list(product(Scope, Scope))
+MEASURE_COMBINATIONS = list(product(Scope, repeat=3))
 IP_VERSIONS = [4, 6]
 # Documentation ranges: routable, but nobody answers there.
 REMOTE = {4: "192.0.2.1", 6: "2001:db8::1"}
@@ -213,10 +214,16 @@ SIGNATURES = [
     '-p udp -m string --hex-string "|000004172710198000000000|" --algo kmp --to 64',
     '-p tcp -m string --string "info_hash=" --algo kmp --to 512',
 ]
+UTP = {
+    4: '-p udp -m length --length 48 -m string --hex-string "|4100|" --algo bm --from 28 --to 30',
+    6: '-p udp -m length --length 68 -m string --hex-string "|4100|" --algo bm --from 48 --to 50',
+}
 SIGNATURES_TAG = '-m comment --comment "tracker-blocker:signatures"'
 CONNECTION_LIMIT_TAG = '-m comment --comment "tracker-blocker:connection_limit"'
+UTP_TAG = '-m comment --comment "tracker-blocker:utp"'
 SIGNATURE_CHAINS = {Scope.OFF: [], Scope.FORWARD: ["forward"], Scope.ALL: ["input", "output", "forward"]}
 CONNECTION_LIMIT_CHAINS = {Scope.OFF: [], Scope.FORWARD: ["forward"], Scope.ALL: ["output", "forward"]}
+UTP_CHAINS = SIGNATURE_CHAINS
 
 HANDSHAKE = b"\x13BitTorrent protocol" + bytes(48)
 UTP_HEADER = bytes(20)
@@ -225,6 +232,8 @@ DATA = Path(__file__).parent / "data"
 # The deepest DHT response of the captures: over IPv6 it ends exactly where the search does.
 DHT_RESPONSE = (DATA / "dht-response-libtorrent-ipv6.bin").read_bytes()
 DNS_QUERY = (DATA / "dns-query.bin").read_bytes()
+UTP_SYNS = [(DATA / name).read_bytes() for name in ("utp-syn-libtorrent.bin", "utp-syn-transmission.bin")]
+STUN_REQUEST = (DATA / "stun-binding-request.bin").read_bytes()
 TRACKER_CONNECT = bytes.fromhex("0000041727101980" + "00000000" + "12345678")
 ANNOUNCE = b"GET /announce?info_hash=%124Vx%9A&peer_id=-TR4000-000000000000&port=51413 HTTP/1.1\r\n\r\n"
 
@@ -294,18 +303,22 @@ def expected_chain(ip_version: int, builtin: str, rules: list[TrackerRule], meas
             f"-A {chain} -m conntrack --ctstate NEW -m connlimit --connlimit-above {measures.max_connections}"
             f" --connlimit-mask {HOST_PREFIX_LENGTH[ip_version]} --connlimit-saddr {CONNECTION_LIMIT_TAG} -j DROP"
         )
+    if builtin in UTP_CHAINS[measures.utp]:
+        lines.append(f"-A {chain} {UTP[ip_version]} {UTP_TAG} -j DROP")
 
     return lines
 
 
-@pytest.mark.parametrize(("signatures", "connection_limit"), SCOPE_COMBINATIONS)
-def test_every_combination_of_measures_installs_exactly_its_rules(signatures: Scope, connection_limit: Scope) -> None:
+@pytest.mark.parametrize(("signatures", "connection_limit", "utp"), MEASURE_COMBINATIONS)
+def test_every_combination_of_measures_installs_exactly_its_rules(
+    signatures: Scope, connection_limit: Scope, utp: Scope
+) -> None:
     before = iptables("-S"), ip6tables("-S")
     rules = [*RULES, IPV6_RULE]
-    measures = Measures(signatures, connection_limit, max_connections=37)
+    measures = Measures(signatures, connection_limit, max_connections=37, utp=utp)
 
     # Whatever was configured before must leave no trace.
-    apply_rules(PREFIX, rules, Measures(Scope.ALL, Scope.ALL, max_connections=7))
+    apply_rules(PREFIX, rules, Measures(Scope.ALL, Scope.ALL, max_connections=7, utp=Scope.ALL))
     apply_rules(PREFIX, rules, measures)
 
     for ip_version in IP_VERSIONS:
@@ -323,6 +336,7 @@ def test_every_combination_of_measures_installs_exactly_its_rules(signatures: Sc
             is_active=True,
             signature_drops=0 if builtin in SIGNATURE_CHAINS[signatures] else None,
             connection_limit_drops=0 if builtin in CONNECTION_LIMIT_CHAINS[connection_limit] else None,
+            utp_drops=0 if builtin in UTP_CHAINS[utp] else None,
         )
         for ip_version in IP_VERSIONS
         for builtin in ("input", "output", "forward")
@@ -395,10 +409,46 @@ def test_signatures_outside_their_scope_leave_the_host_alone(ipv6_route: None, i
 
 
 @pytest.mark.parametrize("ip_version", IP_VERSIONS)
+def test_utp_drops_connection_requests(ipv6_route: None, ip_version: int) -> None:
+    apply_rules(PREFIX, RULES, Measures(utp=Scope.ALL))
+
+    assert all(udp_is_dropped(ip_version, syn) for syn in UTP_SYNS)
+
+    output = chain_statuses(PREFIX)[1 if ip_version == 4 else 4]
+    assert (output.ip_version, output.name) == (ip_version, f"{PREFIX}-output")
+    assert (output.utp_drops, output.signature_drops, output.dropped_packets) == (len(UTP_SYNS), None, 0)
+
+
+@pytest.mark.parametrize("ip_version", IP_VERSIONS)
+def test_utp_lets_other_traffic_through(ipv6_route: None, ip_version: int) -> None:
+    syn = UTP_SYNS[0]
+    apply_rules(PREFIX, RULES, Measures(utp=Scope.ALL))
+
+    assert not udp_is_dropped(ip_version, syn[:-1])
+    assert not udp_is_dropped(ip_version, syn + b"\x00")
+    # ST_STATE, the answer to a SYN, has the same size.
+    assert not udp_is_dropped(ip_version, b"\x21" + syn[1:])
+    assert not udp_is_dropped(ip_version, b"\x00\x00" + syn[:18])
+    assert not udp_is_dropped(ip_version, STUN_REQUEST, port=3478)
+    assert not udp_is_dropped(ip_version, DHT_QUERY)
+    assert not tcp_is_dropped(ip_version, syn)
+    assert chain_statuses(PREFIX)[1 if ip_version == 4 else 4].utp_drops == 0
+
+
+@pytest.mark.parametrize("ip_version", IP_VERSIONS)
+@pytest.mark.parametrize("scope", [Scope.OFF, Scope.FORWARD])
+def test_utp_outside_its_scope_leaves_the_host_alone(ipv6_route: None, ip_version: int, scope: Scope) -> None:
+    apply_rules(PREFIX, RULES, Measures(utp=scope))
+
+    assert not any(udp_is_dropped(ip_version, syn) for syn in UTP_SYNS)
+
+
+@pytest.mark.parametrize("ip_version", IP_VERSIONS)
 def test_measures_never_apply_to_the_own_addresses_of_the_host(ip_version: int) -> None:
-    apply_rules(PREFIX, RULES, Measures(Scope.ALL, Scope.ALL, max_connections=1))
+    apply_rules(PREFIX, RULES, Measures(Scope.ALL, Scope.ALL, max_connections=1, utp=Scope.ALL))
 
     assert not udp_is_dropped(ip_version, DHT_QUERY, host=LOOPBACK[ip_version])
+    assert not udp_is_dropped(ip_version, UTP_SYNS[0], host=LOOPBACK[ip_version])
     assert [udp_is_dropped(ip_version, b"hello", port, LOOPBACK[ip_version]) for port in range(7000, 7005)] == [
         False
     ] * 5
@@ -418,13 +468,14 @@ def test_the_connection_limit_is_exact(ipv6_route: None, ip_version: int, max_co
 
 def test_tracker_rules_keep_working_next_to_the_measures() -> None:
     tracker = RULES[1]
-    apply_rules(PREFIX, RULES, Measures(Scope.ALL, Scope.ALL, max_connections=100))
+    apply_rules(PREFIX, RULES, Measures(Scope.ALL, Scope.ALL, max_connections=100, utp=Scope.ALL))
 
     assert udp_is_dropped(4, b"announce", tracker.port, tracker.ip)
     assert not udp_is_dropped(4, b"announce", tracker.port + 1, tracker.ip)
 
     output = chain_statuses(PREFIX)[1]
     assert (output.dropped_packets, output.signature_drops, output.connection_limit_drops) == (1, 0, 0)
+    assert output.utp_drops == 0
 
 
 @pytest.mark.parametrize("max_connections", [1, 4294967295])
@@ -438,8 +489,10 @@ def test_the_smallest_and_the_largest_connection_limit_can_be_installed(ip_versi
 
 
 def test_measures_are_removed_by_applying_without_them() -> None:
-    apply_rules(PREFIX, RULES, Measures(Scope.ALL, Scope.ALL, max_connections=5))
+    apply_rules(PREFIX, RULES, Measures(Scope.ALL, Scope.ALL, max_connections=5, utp=Scope.ALL))
     apply_rules(PREFIX, RULES, NO_MEASURES)
 
     for ip_version in IP_VERSIONS:
-        assert not any("string" in line or "connlimit" in line for line in listing(ip_version, "-S"))
+        assert not any(
+            "string" in line or "connlimit" in line or "length" in line for line in listing(ip_version, "-S")
+        )

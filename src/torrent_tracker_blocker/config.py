@@ -11,6 +11,7 @@ from torrent_tracker_blocker.measures import NO_MEASURES, ConfigError, Measures,
 SECTIONS = {
     "signatures": ("scope",),
     "connection_limit": ("scope", "max_connections"),
+    "utp": ("scope",),
 }
 
 
@@ -73,6 +74,7 @@ def _parse(document: dict[str, Any]) -> Config:
             signatures=_scope(signatures, "signatures"),
             connection_limit=_scope(connection_limit, "connection_limit"),
             max_connections=connection_limit.get("max_connections"),
+            utp=_scope(sections.get("utp", {}), "utp"),
         ),
     )
 

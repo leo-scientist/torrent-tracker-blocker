@@ -297,7 +297,7 @@ def test_chain_statuses_cover_both_ip_versions(monkeypatch: pytest.MonkeyPatch, 
     ]
 
 
-SCOPE_COMBINATIONS = list(product(Scope, Scope))
+SCOPE_COMBINATIONS = list(product(Scope, repeat=3))
 # The chains that each measure must add its rules to, per scope.
 SIGNATURE_CHAINS = {
     Scope.OFF: [],
@@ -309,6 +309,7 @@ CONNECTION_LIMIT_CHAINS = {
     Scope.FORWARD: ["vpn-forward"],
     Scope.ALL: ["vpn-output", "vpn-forward"],
 }
+UTP_CHAINS = SIGNATURE_CHAINS
 SIGNATURES = [
     '-m string --hex-string "|13|BitTorrent protocol" --algo kmp --to 128',
     '-p udp -m string --string "d1:ad2:id20:" --algo kmp --to 64',
@@ -316,6 +317,11 @@ SIGNATURES = [
     '-p udp -m string --hex-string "|000004172710198000000000|" --algo kmp --to 64',
     '-p tcp -m string --string "info_hash=" --algo kmp --to 512',
 ]
+UTP = {
+    4: '-p udp -m length --length 48 -m string --hex-string "|4100|" --algo bm --from 28 --to 30',
+    6: '-p udp -m length --length 68 -m string --hex-string "|4100|" --algo bm --from 48 --to 50',
+}
+IP_VERSIONS = [4, 6]
 
 
 def signature_commands(scope: Scope) -> list[str]:
@@ -334,8 +340,27 @@ def connection_limit_commands(scope: Scope, max_connections: int) -> list[str]:
     ]
 
 
+def utp_commands(scope: Scope, ip_version: int) -> list[str]:
+    return [
+        f'-A {chain} {UTP[ip_version]} -m comment --comment "tracker-blocker:utp" -j DROP'
+        for chain in UTP_CHAINS[scope]
+    ]
+
+
+def measure_commands(signatures: Scope, connection_limit: Scope, utp: Scope, ip_version: int) -> list[str]:
+    return [
+        *signature_commands(signatures),
+        *connection_limit_commands(connection_limit, 37),
+        *utp_commands(utp, ip_version),
+    ]
+
+
+def is_measure(line: str) -> bool:
+    return "-m string" in line or "-m connlimit" in line
+
+
 def test_apply_script_with_every_measure() -> None:
-    measures = Measures(signatures=Scope.ALL, connection_limit=Scope.ALL, max_connections=150)
+    measures = Measures(signatures=Scope.ALL, connection_limit=Scope.ALL, max_connections=150, utp=Scope.ALL)
 
     assert (
         build_apply_script(CLEAN, "vpn", RULES[:1], measures)
@@ -366,6 +391,9 @@ def test_apply_script_with_every_measure() -> None:
 -A vpn-forward -p tcp -m string --string "info_hash=" --algo kmp --to 512 -m comment --comment "tracker-blocker:signatures" -j DROP
 -A vpn-output -m conntrack --ctstate NEW -m connlimit --connlimit-above 150 --connlimit-saddr -m comment --comment "tracker-blocker:connection_limit" -j DROP
 -A vpn-forward -m conntrack --ctstate NEW -m connlimit --connlimit-above 150 --connlimit-saddr -m comment --comment "tracker-blocker:connection_limit" -j DROP
+-A vpn-input -p udp -m length --length 48 -m string --hex-string "|4100|" --algo bm --from 28 --to 30 -m comment --comment "tracker-blocker:utp" -j DROP
+-A vpn-output -p udp -m length --length 48 -m string --hex-string "|4100|" --algo bm --from 28 --to 30 -m comment --comment "tracker-blocker:utp" -j DROP
+-A vpn-forward -p udp -m length --length 48 -m string --hex-string "|4100|" --algo bm --from 28 --to 30 -m comment --comment "tracker-blocker:utp" -j DROP
 -I INPUT 1 -j vpn-input
 -I OUTPUT 1 -j vpn-output
 -I FORWARD 1 -j vpn-forward
@@ -378,30 +406,45 @@ def test_apply_script_without_measures_is_the_default() -> None:
     assert build_apply_script(CLEAN, "vpn", RULES, Measures()) == build_apply_script(CLEAN, "vpn", RULES)
 
 
-@pytest.mark.parametrize(("signatures", "connection_limit"), SCOPE_COMBINATIONS)
+@pytest.mark.parametrize(("signatures", "connection_limit", "utp"), SCOPE_COMBINATIONS)
+@pytest.mark.parametrize("ip_version", IP_VERSIONS)
 @pytest.mark.parametrize("rules", [RULES, IPV6_RULES, []], ids=["ipv4", "ipv6", "no-rules"])
 @pytest.mark.parametrize("current_rules", [CLEAN, INSTALLED], ids=["clean", "installed"])
 def test_apply_script_puts_each_measure_into_the_chains_of_its_scope(
-    signatures: Scope, connection_limit: Scope, rules: list[TrackerRule], current_rules: str
+    signatures: Scope,
+    connection_limit: Scope,
+    utp: Scope,
+    ip_version: int,
+    rules: list[TrackerRule],
+    current_rules: str,
 ) -> None:
-    measures = Measures(signatures, connection_limit, max_connections=37)
+    measures = Measures(signatures, connection_limit, max_connections=37, utp=utp)
 
-    lines = build_apply_script(current_rules, "vpn", rules, measures).splitlines()
+    lines = build_apply_script(current_rules, "vpn", rules, measures, ip_version).splitlines()
 
-    expected = [*signature_commands(signatures), *connection_limit_commands(connection_limit, 37)]
-    assert [line for line in lines if "-m string" in line or "-m connlimit" in line] == expected
+    expected = measure_commands(signatures, connection_limit, utp, ip_version)
+    assert [line for line in lines if is_measure(line)] == expected
     # Everything else is exactly what is installed without any measure.
     assert [line for line in lines if line not in expected] == build_apply_script(
         current_rules, "vpn", rules
     ).splitlines()
 
 
-@pytest.mark.parametrize(("signatures", "connection_limit"), SCOPE_COMBINATIONS)
+@pytest.mark.parametrize("utp", [Scope.FORWARD, Scope.ALL])
+def test_apply_script_uses_the_utp_rule_of_its_ip_version(utp: Scope) -> None:
+    ipv4_script = build_apply_script(CLEAN, "vpn", RULES, Measures(utp=utp), 4)
+    ipv6_script = build_apply_script(CLEAN, "vpn", IPV6_RULES, Measures(utp=utp), 6)
+
+    assert UTP[4] in ipv4_script and UTP[6] not in ipv4_script
+    assert UTP[6] in ipv6_script and UTP[4] not in ipv6_script
+
+
+@pytest.mark.parametrize(("signatures", "connection_limit", "utp"), SCOPE_COMBINATIONS)
 def test_apply_script_orders_measures_after_the_guards_and_the_tracker_rules(
-    signatures: Scope, connection_limit: Scope
+    signatures: Scope, connection_limit: Scope, utp: Scope
 ) -> None:
-    lines = build_apply_script(CLEAN, "vpn", RULES, Measures(signatures, connection_limit, 37)).splitlines()
-    measure_lines = [index for index, line in enumerate(lines) if "-m string" in line or "-m connlimit" in line]
+    lines = build_apply_script(CLEAN, "vpn", RULES, Measures(signatures, connection_limit, 37, utp)).splitlines()
+    measure_lines = [index for index, line in enumerate(lines) if is_measure(line)]
     tracker_lines = [index for index, line in enumerate(lines) if "port" in line]
     guards = [index for index, line in enumerate(lines) if line.endswith("-j RETURN")]
     jumps = [index for index, line in enumerate(lines) if line.startswith("-I")]
@@ -445,12 +488,12 @@ def as_listing(script: str, packets: int) -> str:
     return "\n".join(listing) + "\n"
 
 
-@pytest.mark.parametrize(("signatures", "connection_limit"), SCOPE_COMBINATIONS)
+@pytest.mark.parametrize(("signatures", "connection_limit", "utp"), SCOPE_COMBINATIONS)
 @pytest.mark.parametrize("rules", [RULES, IPV6_RULES, []], ids=["ipv4", "ipv6", "no-rules"])
 def test_parse_status_tells_the_measures_apart_in_every_combination(
-    signatures: Scope, connection_limit: Scope, rules: list[TrackerRule]
+    signatures: Scope, connection_limit: Scope, utp: Scope, rules: list[TrackerRule]
 ) -> None:
-    script = build_apply_script(CLEAN, "vpn", rules, Measures(signatures, connection_limit, max_connections=37))
+    script = build_apply_script(CLEAN, "vpn", rules, Measures(signatures, connection_limit, 37, utp))
 
     assert parse_status(as_listing(script, packets=5), "vpn", 4) == [
         ChainStatus(
@@ -461,6 +504,7 @@ def test_parse_status_tells_the_measures_apart_in_every_combination(
             is_active=True,
             signature_drops=5 * len(SIGNATURES) if chain in SIGNATURE_CHAINS[signatures] else None,
             connection_limit_drops=5 if chain in CONNECTION_LIMIT_CHAINS[connection_limit] else None,
+            utp_drops=5 if chain in UTP_CHAINS[utp] else None,
         )
         for chain in ["vpn-input", "vpn-output", "vpn-forward"]
     ]
@@ -481,6 +525,7 @@ VERBOSE_WITH_MEASURES = """\
 -A vpn-forward -p udp -m string --hex-string "|000004172710198000000000|" --algo kmp --to 64 -m comment --comment "tracker-blocker:signatures" -c 3 132 -j DROP
 -A vpn-forward -p tcp -m string --string "info_hash=" --algo kmp --to 512 -m comment --comment "tracker-blocker:signatures" -c 0 0 -j DROP
 -A vpn-forward -m conntrack --ctstate NEW -m connlimit --connlimit-above 200 --connlimit-mask 32 --connlimit-saddr -m comment --comment "tracker-blocker:connection_limit" -c 11 660 -j DROP
+-A vpn-forward -p udp -m length --length 48 -m string --hex-string "|4100|" --algo bm --from 28 --to 30 -m comment --comment "tracker-blocker:utp" -c 6 288 -j DROP
 -A vpn-output -m addrtype --dst-type LOCAL -c 2 120 -j RETURN
 -A vpn-output -d 46.4.109.148/32 -p tcp -m tcp --dport 6969 -c 1 60 -j DROP
 """  # noqa: E501
@@ -501,6 +546,7 @@ def test_parse_status_counts_what_each_measure_dropped(prefix: str) -> None:
             is_active=True,
             signature_drops=39,
             connection_limit_drops=11,
+            utp_drops=6,
         ),
     ]
 
@@ -512,26 +558,36 @@ def test_parse_status_tells_the_measures_apart_by_their_tag() -> None:
 -A FORWARD -c 0 0 -j vpn-forward
 -A vpn-forward -m string --string "x" --algo kmp --to 64 -m comment --comment "tracker-blocker:connection_limit" -c 2 120 -j DROP
 -A vpn-forward -m connlimit --connlimit-above 3 -m comment --comment "tracker-blocker:signatures" -c 5 300 -j DROP
+-A vpn-forward -m string --string "y" --algo kmp --to 64 -m comment --comment "tracker-blocker:utp" -c 1 60 -j DROP
 """  # noqa: E501
 
     assert parse_status(verbose_rules, "vpn", 4) == [
         ChainStatus(
-            4, "vpn-forward", rules=0, dropped_packets=0, is_active=True, signature_drops=5, connection_limit_drops=2
+            4,
+            "vpn-forward",
+            rules=0,
+            dropped_packets=0,
+            is_active=True,
+            signature_drops=5,
+            connection_limit_drops=2,
+            utp_drops=1,
         )
     ]
 
 
-@pytest.mark.parametrize(("signatures", "connection_limit"), SCOPE_COMBINATIONS)
+@pytest.mark.parametrize(("signatures", "connection_limit", "utp"), SCOPE_COMBINATIONS)
 def test_apply_rules_installs_the_measures_for_both_ip_versions(
-    commands: Commands, ipv6_stack: Path, signatures: Scope, connection_limit: Scope
+    commands: Commands, ipv6_stack: Path, signatures: Scope, connection_limit: Scope, utp: Scope
 ) -> None:
-    firewall.apply_rules("vpn", [*RULES, *IPV6_RULES], Measures(signatures, connection_limit, max_connections=37))
+    firewall.apply_rules("vpn", [*RULES, *IPV6_RULES], Measures(signatures, connection_limit, 37, utp))
 
-    expected = [*signature_commands(signatures), *connection_limit_commands(connection_limit, 37)]
-    for command, script in commands[2:]:
-        assert command[0] in ("iptables-restore", "ip6tables-restore")
+    restores = [(command[0], script) for command, script in commands[2:]]
+    assert [restore for restore, _ in restores] == ["iptables-restore", "ip6tables-restore"]
+    for (_, script), ip_version in zip(restores, IP_VERSIONS, strict=True):
         assert script is not None
-        assert [line for line in script.splitlines() if "-m string" in line or "-m connlimit" in line] == expected
+        assert [line for line in script.splitlines() if is_measure(line)] == measure_commands(
+            signatures, connection_limit, utp, ip_version
+        )
 
 
 def test_apply_rules_installs_no_measure_by_default(commands: Commands, ipv6_stack: Path) -> None:

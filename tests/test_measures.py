@@ -41,5 +41,10 @@ def test_no_number_is_needed_while_the_connection_limit_is_off(signatures: Scope
     assert Measures(signatures).max_connections is None
 
 
+@pytest.mark.parametrize("utp", Scope)
+def test_utp_needs_no_other_setting(utp: Scope) -> None:
+    assert Measures(utp=utp).utp is utp
+
+
 def test_scopes_are_spelled_as_in_the_configuration_file() -> None:
     assert [str(scope) for scope in Scope] == ["off", "forward", "all"]

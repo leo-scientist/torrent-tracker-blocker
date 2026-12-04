@@ -1,7 +1,7 @@
-"""What the signatures catch in the packets captured from real programs (see tests/data/README.md).
+"""What the signatures and the uTP rule catch in the packets captured from real programs (see tests/data/README.md).
 
-The kernel's string match is modelled here, so that every captured payload can be checked
-without root: tests/test_integration.py checks the real one.
+The kernel's string and length matches are modelled here, so that every captured payload can be
+checked without root: tests/test_integration.py checks the real ones.
 """
 
 import ipaddress
@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from torrent_tracker_blocker.firewall import SIGNATURE_MATCHES
+from torrent_tracker_blocker.firewall import SIGNATURE_MATCHES, UTP_MATCHES
 
 DATA = Path(__file__).parent / "data"
 HANDSHAKE, DHT_QUERY, DHT_RESPONSE, TRACKER_CONNECT, ANNOUNCE = SIGNATURE_MATCHES
@@ -23,10 +23,13 @@ UDP_HEADER_LENGTH = 8
 # Every TCP segment in the captures carries the timestamp option, which makes the header 32 bytes.
 TCP_HEADER_LENGTH = 32
 # The options of a signature that matches() knows how to apply.
-MODELLED_OPTIONS = {"-p", "-m", "--string", "--hex-string", "--algo", "--from", "--to"}
+MODELLED_OPTIONS = {"-p", "-m", "--length", "--string", "--hex-string", "--algo", "--from", "--to"}
+# Stands for the uTP rule of the IP version under test.
+UTP = "utp"
+UTP_SYNS = ["utp-syn-libtorrent.bin", "utp-syn-transmission.bin"]
 
-# Every captured payload, its transport and the one signature that must catch it: None where no
-# signature may catch anything.
+# Every captured payload, its transport and the one rule that must catch it: None where no rule
+# may catch anything.
 FIXTURES = [
     ("dht-query-libtorrent.bin", "udp", DHT_QUERY),
     ("dht-query-transmission.bin", "udp", DHT_QUERY),
@@ -40,9 +43,9 @@ FIXTURES = [
     ("http-tracker-announce-transmission.bin", "tcp", ANNOUNCE),
     ("http-tracker-announce-aria2.bin", "tcp", ANNOUNCE),
     ("plain-aria2-to-libtorrent.flow", "tcp", HANDSHAKE),
-    # BitTorrent that the signatures cannot see.
-    ("utp-syn-libtorrent.bin", "udp", None),
-    ("utp-syn-transmission.bin", "udp", None),
+    ("utp-syn-libtorrent.bin", "udp", UTP),
+    ("utp-syn-transmission.bin", "udp", UTP),
+    # BitTorrent that no rule can see.
     ("mse-libtorrent-to-transmission.flow", "tcp", None),
     ("mse-transmission-to-libtorrent.flow", "tcp", None),
     ("mse-transmission-to-aria2.flow", "tcp", None),
@@ -112,10 +115,11 @@ def pattern(options: dict[str, str]) -> bytes:
 
 
 def matches(signature: str, ip_version: int, protocol: str, payload: bytes) -> bool:
-    """Whether the kernel's string match finds the signature in this packet.
+    """Whether the kernel's length and string matches accept this packet.
 
-    --from and --to count from the start of the IP header, and the whole pattern has to end
-    by --to (skb_find_text in net/core/skbuff.c).
+    --length is the length of the whole packet, IP header included (xt_length.c). --from and --to
+    count from the start of the IP header, and the whole pattern has to end by --to
+    (skb_find_text in net/core/skbuff.c).
     """
     tokens = shlex.split(signature)
     options = dict(zip(tokens[::2], tokens[1::2], strict=True))
@@ -125,6 +129,9 @@ def matches(signature: str, ip_version: int, protocol: str, payload: bytes) -> b
         return False
 
     packet = ip_packet(ip_version, protocol, payload)
+
+    if "--length" in options and len(packet) != int(options["--length"]):
+        return False
 
     return packet.find(pattern(options), int(options.get("--from", 0)), int(options["--to"])) != -1
 
@@ -143,11 +150,23 @@ def test_each_captured_packet_is_caught_by_its_own_signature_only(
     caught = {
         candidate
         for payload in payloads(name)
-        for candidate in SIGNATURE_MATCHES
+        for candidate in (*SIGNATURE_MATCHES, UTP_MATCHES[ip_version])
         if matches(candidate, ip_version, protocol, payload)
     }
+    expected = UTP_MATCHES[ip_version] if signature == UTP else signature
 
-    assert caught == ({signature} if signature else set())
+    assert caught == ({expected} if expected else set())
+
+
+@pytest.mark.parametrize("ip_version", IP_VERSIONS)
+@pytest.mark.parametrize("name", UTP_SYNS)
+def test_the_utp_rule_needs_a_payload_of_exactly_twenty_bytes(name: str, ip_version: int) -> None:
+    [syn] = payloads(name)
+
+    assert not matches(UTP_MATCHES[ip_version], ip_version, "udp", syn[:-1])
+    assert not matches(UTP_MATCHES[ip_version], ip_version, "udp", syn + b"\x00")
+    # The same header from a uTP packet that does not open a connection: ST_STATE.
+    assert not matches(UTP_MATCHES[ip_version], ip_version, "udp", b"\x21" + syn[1:])
 
 
 @pytest.mark.parametrize(("name", "ip_version", "smallest_to"), SMALLEST_DHT_RESPONSE_TO)
@@ -159,3 +178,17 @@ def test_the_model_ends_the_search_where_the_kernel_does(name: str, ip_version: 
 
     assert is_caught(smallest_to)
     assert not is_caught(smallest_to - 1)
+
+
+# Where the uTP SYN starts in the packet; the kernel matched "|4100|" with --from at that offset and
+# --to two bytes further, and missed it with --to one byte closer or --from one byte further.
+@pytest.mark.parametrize(("ip_version", "start"), [(4, 28), (6, 48)])
+def test_the_model_starts_the_search_where_the_kernel_does(ip_version: int, start: int) -> None:
+    [syn] = payloads("utp-syn-libtorrent.bin")
+
+    def is_caught(start_from: int, to: int) -> bool:
+        return matches(f'-p udp -m string --hex-string "|4100|" --from {start_from} --to {to}', ip_version, "udp", syn)
+
+    assert is_caught(start, start + 2)
+    assert not is_caught(start, start + 1)
+    assert not is_caught(start + 1, start + 3)

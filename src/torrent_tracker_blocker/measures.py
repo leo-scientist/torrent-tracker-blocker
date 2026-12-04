@@ -40,6 +40,8 @@ class Measures:
     connection_limit: Scope = Scope.OFF
     # No default: the right number depends on what the clients do, so whoever enables the limit sets it.
     max_connections: int | None = None
+    # Drop uTP connection requests, whose header stays readable when the connection is encrypted.
+    utp: Scope = Scope.OFF
 
     def __post_init__(self) -> None:
         if self.max_connections is None:
