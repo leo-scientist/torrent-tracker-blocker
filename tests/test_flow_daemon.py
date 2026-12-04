@@ -5,24 +5,30 @@ import signal
 import socket
 import threading
 from dataclasses import asdict
+from itertools import product
 from pathlib import Path
 
 import pytest
 from packets import MSE_FLOWS, UDP, ack, build, build_flow, packet_message, read_payload
 
 from torrent_tracker_blocker.flow import daemon
-from torrent_tracker_blocker.flow.classify import Verdict
+from torrent_tracker_blocker.flow.classify import Detection, Flow, Verdict
 from torrent_tracker_blocker.flow.daemon import Analyzer, Stats, serve
 from torrent_tracker_blocker.flow.netlink import NF_REPEAT, Packet, Received
-from torrent_tracker_blocker.flow.settings import FlowAnalysis
+from torrent_tracker_blocker.flow.settings import DEFAULT_MARK_MASK, FlowAnalysis, Mode
 from torrent_tracker_blocker.measures import Scope
 
-FLOW_ANALYSIS = FlowAnalysis(scope=Scope.FORWARD, encrypted_handshakes=True)
-SEEN, DECIDED, BITTORRENT = 0x01000000, 0x02000000, 0x04000000
+FLOW_ANALYSIS = FlowAnalysis(scope=Scope.FORWARD, encrypted_handshakes=Mode.OBSERVE)
+PEERS = FlowAnalysis(Scope.FORWARD, peer_behavior=Mode.OBSERVE, peer_threshold=100)
+SEEN, DECIDED, BITTORRENT, DROP = 0x01000000, 0x02000000, 0x04000000, 0x08000000
 # Bits that other programs set, outside the default mark_mask.
 FOREIGN = 0xF0000ABC
 MSE = build_flow("mse-libtorrent-to-transmission.flow")
 TLS = build_flow("tls-clienthello-curl.flow", client_port=40000)
+DHT_QUERY = build(read_payload("dht-query-libtorrent.bin"), UDP)
+# Neither BitTorrent nor any protocol the classifier knows.
+UNKNOWN = bytes(range(1, 33))
+PEER_THRESHOLD = 3
 
 
 class FakeQueue:
@@ -66,8 +72,8 @@ def run_queue(
     return queue
 
 
-def read_stats(tmp_path: Path) -> dict[str, int]:
-    stats: dict[str, int] = json.loads((tmp_path / "stats.json").read_text())
+def read_stats(tmp_path: Path) -> dict[str, object]:
+    stats: dict[str, object] = json.loads((tmp_path / "stats.json").read_text())
     return stats
 
 
@@ -75,29 +81,32 @@ def test_the_analyzer_returns_a_verdict_only_with_the_packet_that_decides() -> N
     analyzer = Analyzer(FLOW_ANALYSIS)
 
     assert [analyzer.judge(packet, 0.0) for packet in MSE] == [
-        Verdict.UNDECIDED,
-        Verdict.UNDECIDED,
-        Verdict.BITTORRENT,
-        Verdict.UNDECIDED,
+        None,
+        None,
+        Flow(Verdict.BITTORRENT, Detection.HANDSHAKE),
+        None,
     ]
-    assert [analyzer.judge(packet, 0.0) for packet in TLS] == [Verdict.CLEAN, Verdict.UNDECIDED]
-    assert analyzer.stats == Stats(packets=6, flows_clean=1, flows_bittorrent=1, bittorrent_by_handshake=1)
+    assert [analyzer.judge(packet, 0.0) for packet in TLS] == [Flow(Verdict.CLEAN), None]
+    assert analyzer.stats == Stats(
+        encrypted_handshakes=Mode.OBSERVE, packets=6, flows_clean=1, flows_bittorrent=1, bittorrent_by_handshake=1
+    )
 
 
 @pytest.mark.parametrize("name", MSE_FLOWS)
 def test_without_encrypted_handshakes_the_analyzer_finds_the_handshake_clean(name: str) -> None:
-    analyzer = Analyzer(FlowAnalysis(Scope.FORWARD, peer_behavior=True, peer_threshold=100))
+    analyzer = Analyzer(PEERS)
 
-    assert [analyzer.judge(packet, 0.0) for packet in build_flow(name)][0] is Verdict.CLEAN
-    assert analyzer.stats == Stats(packets=4, flows_clean=1)
+    assert [analyzer.judge(packet, 0.0) for packet in build_flow(name)][0] == Flow(Verdict.CLEAN)
+    assert analyzer.stats == Stats(peer_behavior=Mode.OBSERVE, packets=4, flows_clean=1)
 
 
 def test_without_encrypted_handshakes_plaintext_bittorrent_is_still_found() -> None:
-    analyzer = Analyzer(FlowAnalysis(Scope.FORWARD, peer_behavior=True, peer_threshold=100))
+    analyzer = Analyzer(PEERS)
+    plaintext = Flow(Verdict.BITTORRENT, Detection.PLAINTEXT)
 
-    assert analyzer.judge(build_flow("plain-aria2-to-libtorrent.flow")[0], 0.0) is Verdict.BITTORRENT
-    assert analyzer.judge(build(read_payload("utp-syn-libtorrent.bin"), UDP), 0.0) is Verdict.BITTORRENT
-    assert analyzer.stats == Stats(packets=2, flows_bittorrent=2, bittorrent_by_plaintext=2)
+    assert analyzer.judge(build_flow("plain-aria2-to-libtorrent.flow")[0], 0.0) == plaintext
+    assert analyzer.judge(build(read_payload("utp-syn-libtorrent.bin"), UDP), 0.0) == plaintext
+    assert analyzer.stats == Stats(peer_behavior=Mode.OBSERVE, packets=2, flows_bittorrent=2, bittorrent_by_plaintext=2)
 
 
 def test_the_analyzer_counts_flows_that_leave_undecided() -> None:
@@ -108,7 +117,7 @@ def test_the_analyzer_counts_flows_that_leave_undecided() -> None:
 
     analyzer.expire(1000.0)
 
-    assert analyzer.stats == Stats(packets=3, flows_clean=1, flows_undecided=1)
+    assert analyzer.stats == Stats(encrypted_handshakes=Mode.OBSERVE, packets=3, flows_clean=1, flows_undecided=1)
 
 
 def test_a_packet_that_breaks_the_analysis_goes_through_and_is_counted(
@@ -120,8 +129,8 @@ def test_a_packet_that_breaks_the_analysis_goes_through_and_is_counted(
     monkeypatch.setattr(daemon, "advance", advance)
     analyzer = Analyzer(FLOW_ANALYSIS)
 
-    assert [analyzer.judge(packet, 0.0) for packet in MSE] == [Verdict.UNDECIDED] * 4
-    assert analyzer.stats == Stats(packets=4, errors=4)
+    assert [analyzer.judge(packet, 0.0) for packet in MSE] == [None] * 4
+    assert analyzer.stats == Stats(encrypted_handshakes=Mode.OBSERVE, packets=4, errors=4)
     # Logged once, not for every packet.
     assert caplog.text.count("Could not judge a packet") == 1
 
@@ -141,6 +150,8 @@ def test_every_packet_goes_back_with_repeat_and_keeps_the_marks_of_others(tmp_pa
     # One send per receive.
     assert queue.sends == [2, 4, 1, 0]
     assert read_stats(tmp_path) == {
+        "encrypted_handshakes": "observe",
+        "peer_behavior": "off",
         "packets": 7,
         "flows_clean": 1,
         "flows_bittorrent": 1,
@@ -156,10 +167,49 @@ def test_every_packet_goes_back_with_repeat_and_keeps_the_marks_of_others(tmp_pa
 
 
 def test_the_marks_follow_the_mark_mask(tmp_path: Path) -> None:
-    flow = FlowAnalysis(scope=Scope.ALL, encrypted_handshakes=True, mark_mask=0x00F0_0100)
-    queue = run_queue(tmp_path, [build(read_payload("dht-query-libtorrent.bin"), UDP)], flow=flow)
+    flow = FlowAnalysis(scope=Scope.ALL, encrypted_handshakes=Mode.DROP, mark_mask=0x00F0_0100)
+    queue = run_queue(tmp_path, [DHT_QUERY], flow=flow)
 
-    assert queue.answered == [(1, NF_REPEAT, (FOREIGN & ~0x00F00100) | 0x00300100)]
+    assert queue.answered == [(1, NF_REPEAT, (FOREIGN & ~0x00F00100) | 0x00700100)]
+
+
+def own_bits(queue: FakeQueue) -> list[int]:
+    return [mark & DEFAULT_MARK_MASK for _, _, mark in queue.answered]
+
+
+def found(is_dropped: bool) -> int:
+    """The bits of the packet that decides a BitTorrent connection."""
+    return SEEN | DECIDED | BITTORRENT | (DROP if is_dropped else 0)
+
+
+# All but both off, which is no flow analysis.
+@pytest.mark.parametrize(("encrypted_handshakes", "peer_behavior"), list(product(Mode, Mode))[1:])
+def test_the_drop_bit_follows_the_mode_of_what_found_the_connection(
+    tmp_path: Path, encrypted_handshakes: Mode, peer_behavior: Mode
+) -> None:
+    flow = FlowAnalysis(Scope.FORWARD, encrypted_handshakes, peer_behavior, peer_threshold=100)
+
+    queue = run_queue(tmp_path, MSE + [DHT_QUERY], flow=flow)
+
+    if encrypted_handshakes is Mode.OFF:
+        handshake = [SEEN | DECIDED, SEEN, SEEN, SEEN]
+    else:
+        handshake = [SEEN, SEEN, found(encrypted_handshakes is Mode.DROP), SEEN]
+
+    # Unencrypted BitTorrent is dropped as soon as one of the heuristics drops.
+    assert own_bits(queue) == [*handshake, found(Mode.DROP in (encrypted_handshakes, peer_behavior))]
+
+
+@pytest.mark.parametrize(("encrypted_handshakes", "peer_behavior"), list(product(Mode, (Mode.OBSERVE, Mode.DROP))))
+def test_the_drop_bit_follows_the_mode_of_peer_behavior(
+    tmp_path: Path, encrypted_handshakes: Mode, peer_behavior: Mode
+) -> None:
+    flow = FlowAnalysis(Scope.FORWARD, encrypted_handshakes, peer_behavior, peer_threshold=PEER_THRESHOLD)
+    datagrams = [build(UNKNOWN, UDP, destination=(f"10.88.0.{index}", 40000)) for index in range(PEER_THRESHOLD + 2)]
+
+    queue = run_queue(tmp_path, datagrams, flow=flow)
+
+    assert own_bits(queue) == [SEEN] * PEER_THRESHOLD + [found(peer_behavior is Mode.DROP)] * 2
 
 
 def test_overflows_and_kernel_errors_are_counted_and_the_daemon_goes_on(
@@ -185,7 +235,7 @@ def test_addresses_are_only_logged_with_log_flows(tmp_path: Path, caplog: pytest
     run_queue(tmp_path, MSE + TLS)
     assert "10.77.0" not in caplog.text
 
-    run_queue(tmp_path, MSE + TLS, flow=FlowAnalysis(Scope.FORWARD, encrypted_handshakes=True, log_flows=True))
+    run_queue(tmp_path, MSE + TLS, flow=FlowAnalysis(Scope.FORWARD, encrypted_handshakes=Mode.DROP, log_flows=True))
     assert "tcp 10.77.0.3:51413 - 10.77.0.2:6881: bittorrent by handshake" in caplog.text
     assert "tcp 10.77.0.3:40000 - 10.77.0.2:6881: clean" in caplog.text
     assert len(caplog.records) == 2
@@ -243,7 +293,14 @@ def test_run_binds_judges_and_unbinds_on_sigterm(monkeypatch: pytest.MonkeyPatch
 
 
 def test_read_stats_gives_back_what_write_stats_wrote(tmp_path: Path) -> None:
-    stats = Stats(packets=10, flows_bittorrent=2, bittorrent_by_handshake=1, bittorrent_by_peer_behavior=1)
+    stats = Stats(
+        Mode.DROP,
+        Mode.OBSERVE,
+        packets=10,
+        flows_bittorrent=2,
+        bittorrent_by_handshake=1,
+        bittorrent_by_peer_behavior=1,
+    )
     daemon.write_stats(tmp_path / "stats.json", stats)
 
     assert daemon.read_stats(tmp_path / "stats.json") == stats
@@ -268,6 +325,10 @@ def test_read_stats_ignores_counters_it_does_not_know(tmp_path: Path) -> None:
         json.dumps({**asdict(Stats()), "errors": 1.5}),
         json.dumps({**asdict(Stats()), "errors": "1"}),
         json.dumps({key: value for key, value in asdict(Stats()).items() if key != "overflows"}),
+        json.dumps({key: value for key, value in asdict(Stats()).items() if key != "peer_behavior"}),
+        json.dumps({**asdict(Stats()), "encrypted_handshakes": "on"}),
+        json.dumps({**asdict(Stats()), "encrypted_handshakes": True}),
+        json.dumps({**asdict(Stats()), "peer_behavior": 2}),
     ],
 )
 def test_read_stats_refuses_a_file_the_daemon_did_not_write(tmp_path: Path, content: str) -> None:

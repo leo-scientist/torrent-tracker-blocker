@@ -16,7 +16,6 @@ SECTIONS = {
     "tracker_names": ("scope",),
     "flow_analysis": (
         "scope",
-        "mode",
         "encrypted_handshakes",
         "peer_behavior",
         "peer_threshold",
@@ -26,7 +25,11 @@ SECTIONS = {
     ),
 }
 # The options of [flow_analysis] that FlowAnalysis checks itself.
-FLOW_ANALYSIS_VALUES = ("encrypted_handshakes", "peer_behavior", "peer_threshold", "queue", "mark_mask", "log_flows")
+FLOW_ANALYSIS_VALUES = ("peer_threshold", "queue", "mark_mask", "log_flows")
+# What to write instead of an option that is not one.
+OPTION_HINTS = {
+    ("flow_analysis", "mode"): 'each heuristic has a mode of its own, such as encrypted_handshakes = "drop"'
+}
 
 
 @dataclass(frozen=True)
@@ -65,11 +68,16 @@ def _scope(section: dict[str, Any], name: str) -> Scope:
     return Scope(value)
 
 
-def _mode(section: dict[str, Any]) -> Mode:
-    value = section.get("mode", Mode.OBSERVE.value)
+def _mode(section: dict[str, Any], name: str) -> Mode:
+    value = section.get(name, Mode.OFF.value)
+    expected = f'{name} in [flow_analysis] must be "off", "observe" or "drop"'
+
+    # Switches are true or false elsewhere; a heuristic needs one more value.
+    if isinstance(value, bool):
+        raise ConfigError(f'{expected}, not {str(value).lower()}: "observe" counts what it finds, "drop" drops it too')
 
     if not isinstance(value, str) or value not in list(Mode):
-        raise ConfigError(f'mode in [flow_analysis] must be "observe" or "drop", not {value!r}')
+        raise ConfigError(f"{expected}, not {value!r}")
 
     return Mode(value)
 
@@ -77,7 +85,8 @@ def _mode(section: dict[str, Any]) -> Mode:
 def _flow_analysis(section: dict[str, Any]) -> FlowAnalysis:
     return FlowAnalysis(
         scope=_scope(section, "flow_analysis"),
-        mode=_mode(section),
+        encrypted_handshakes=_mode(section, "encrypted_handshakes"),
+        peer_behavior=_mode(section, "peer_behavior"),
         **{option: section[option] for option in FLOW_ANALYSIS_VALUES if option in section},
     )
 
@@ -96,7 +105,9 @@ def _parse(document: dict[str, Any]) -> Config:
         unknown = set(cast("dict[str, object]", section)) - set(SECTIONS[name])
 
         if unknown:
-            raise ConfigError(f"unknown option {min(unknown)!r} in [{name}]")
+            option = min(unknown)
+            hint = OPTION_HINTS.get((name, option))
+            raise ConfigError(f"unknown option {option!r} in [{name}]" + (f": {hint}" if hint else ""))
 
     signatures = sections.get("signatures", {})
     connection_limit = sections.get("connection_limit", {})

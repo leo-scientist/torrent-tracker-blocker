@@ -23,10 +23,16 @@ RULES = [TrackerRule("tcp", 6969, "46.4.109.148")]
 NAMES = [TrackerName("tracker.example.org", 443)]
 CLEAN = "-P INPUT ACCEPT\n-P FORWARD ACCEPT\n-P OUTPUT ACCEPT\n"
 CLEAN_MANGLE = "-P PREROUTING ACCEPT\n-P INPUT ACCEPT\n-P FORWARD ACCEPT\n-P OUTPUT ACCEPT\n-P POSTROUTING ACCEPT\n"
-FORWARD = FlowAnalysis(Scope.FORWARD, encrypted_handshakes=True)
-ALL = FlowAnalysis(Scope.ALL, encrypted_handshakes=True, queue=7, mark_mask=0x00000700)
-FORWARD_DROP = FlowAnalysis(Scope.FORWARD, Mode.DROP, encrypted_handshakes=True)
-ALL_DROP = FlowAnalysis(Scope.ALL, Mode.DROP, peer_behavior=True, peer_threshold=50, queue=7, mark_mask=0x00000700)
+FORWARD = FlowAnalysis(Scope.FORWARD, encrypted_handshakes=Mode.OBSERVE)
+ALL = FlowAnalysis(Scope.ALL, encrypted_handshakes=Mode.OBSERVE, queue=7, mark_mask=0x00000F00)
+FORWARD_DROP = FlowAnalysis(Scope.FORWARD, encrypted_handshakes=Mode.DROP)
+ALL_DROP = FlowAnalysis(Scope.ALL, peer_behavior=Mode.DROP, peer_threshold=50, queue=7, mark_mask=0x00000F00)
+# Every combination of modes in which both heuristics are on.
+BOTH = [
+    FlowAnalysis(Scope.FORWARD, encrypted_handshakes, peer_behavior, peer_threshold=50)
+    for encrypted_handshakes in (Mode.OBSERVE, Mode.DROP)
+    for peer_behavior in (Mode.OBSERVE, Mode.DROP)
+]
 EVERY_MEASURE = Measures(Scope.ALL, Scope.ALL, 100, Scope.ALL, Scope.ALL)
 DROP_RULES = """\
 -A {chain} -p tcp -m connmark --mark {bits} -m comment --comment "tracker-blocker:flow_analysis" \
@@ -61,7 +67,7 @@ def flow_rules(chain: str, flow_analysis: FlowAnalysis) -> str:
         seen=marks.seen,
         decided=marks.decided,
         seen_decided=marks.seen | marks.decided,
-        verdict=marks.decided | marks.bittorrent,
+        verdict=marks.decided | marks.bittorrent | marks.drop,
         every=marks.seen | marks.decided | marks.bittorrent,
         queue=flow_analysis.queue,
     )
@@ -98,7 +104,7 @@ def test_the_default_marks_and_queue() -> None:
 
     assert "-m mark --mark 0x1000000/0x1000000 " in script
     assert "-m connmark --mark 0x2000000/0x2000000 " in script
-    assert "--save-mark --nfmask 0x6000000 --ctmask 0x6000000" in script
+    assert "--save-mark --nfmask 0xe000000 --ctmask 0xe000000" in script
     assert "-m mark --mark 0x7000000/0x7000000 " in script
     assert script.count("-j NFQUEUE --queue-num 6881 --queue-bypass") == 2
 
@@ -126,7 +132,18 @@ def test_drop_mode_on_forwarded_traffic_adds_the_drops_to_the_filter_table() -> 
     jumps = "-I INPUT 1 -j vpn-input\n"
 
     # The mangle table is the same in both modes.
-    assert script == observe.replace(jumps, drop_rules("vpn-forward", "0x6000000/0x6000000") + jumps)
+    assert script == observe.replace(jumps, drop_rules("vpn-forward", "0xe000000/0xe000000") + jumps)
+
+
+@pytest.mark.parametrize("flow_analysis", BOTH)
+def test_the_drops_exist_while_a_heuristic_drops(flow_analysis: FlowAnalysis) -> None:
+    script = build_apply_script(CLEAN, "vpn", RULES, flow_analysis=flow_analysis, current_mangle_rules=CLEAN_MANGLE)
+    observe = build_apply_script(CLEAN, "vpn", RULES, flow_analysis=FORWARD, current_mangle_rules=CLEAN_MANGLE)
+    jumps = "-I INPUT 1 -j vpn-input\n"
+    drops = drop_rules("vpn-forward", "0xe000000/0xe000000") if flow_analysis.drops else ""
+
+    # Only the drop bit, which the daemon sets by the mode of what found the connection, tells the modes apart.
+    assert script == observe.replace(jumps, drops + jumps)
 
 
 def test_drop_mode_on_all_traffic_adds_the_drops_to_every_chain() -> None:
@@ -134,7 +151,7 @@ def test_drop_mode_on_all_traffic_adds_the_drops_to_every_chain() -> None:
     mangle, filter_table = script.split("COMMIT\n", 1)
     without_flow = build_apply_script(CLEAN, "vpn", RULES)
     jumps = "-I INPUT 1 -j vpn-input\n"
-    drops = "".join(drop_rules(f"vpn-{chain}", "0x600/0x600") for chain in ("input", "output", "forward"))
+    drops = "".join(drop_rules(f"vpn-{chain}", "0xe00/0xe00") for chain in ("input", "output", "forward"))
 
     assert (
         mangle + "COMMIT\n"
@@ -163,7 +180,11 @@ def test_drop_mode_composes_with_every_other_measure(flow_analysis: FlowAnalysis
 
 def test_drop_mode_leaves_nothing_behind_once_flow_analysis_is_off() -> None:
     script = build_apply_script(
-        CLEAN, "vpn", RULES, flow_analysis=FlowAnalysis(mode=Mode.DROP), current_mangle_rules=CLEAN_MANGLE
+        CLEAN,
+        "vpn",
+        RULES,
+        flow_analysis=FlowAnalysis(encrypted_handshakes=Mode.DROP),
+        current_mangle_rules=CLEAN_MANGLE,
     )
 
     assert script == build_apply_script(CLEAN, "vpn", RULES)

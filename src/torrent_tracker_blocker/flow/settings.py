@@ -11,15 +11,17 @@ DEFAULT_QUEUE = 6881
 MAX_MARK = 2**32 - 1
 DEFAULT_MARK_MASK = 0x0F000000
 # The mark bits that the rules and the daemon use: the lowest ones of the mask.
-MARK_BITS = 3
+MARK_BITS = 4
 # The daemon keeps up to peer_threshold + 1 remote addresses of each client in memory, so this bounds its
 # memory too: see MAX_CLIENTS in flow/peers.py.
 MAX_PEER_THRESHOLD = 500
 
 
 class Mode(StrEnum):
-    """What happens to the connections found to be BitTorrent."""
+    """What a heuristic does with the connections it finds to be BitTorrent."""
 
+    # The heuristic does not run.
+    OFF = "off"
     # Counted, never dropped.
     OBSERVE = "observe"
     # Counted, and dropped by the filter rules.
@@ -36,6 +38,8 @@ class Marks:
     decided: int
     # Together with decided: the connection is BitTorrent.
     bittorrent: int
+    # Together with decided and bittorrent: what found the connection drops it, so the filter rules do.
+    drop: int
 
 
 def _is_whole_number(value: object, lowest: int, highest: int) -> bool:
@@ -52,11 +56,10 @@ class FlowAnalysis:
     """The [flow_analysis] section; invalid values are rejected."""
 
     scope: Scope = Scope.OFF
-    mode: Mode = Mode.OBSERVE
     # The heuristic that recognises the encrypted BitTorrent handshake (MSE) by its sizes and randomness.
-    encrypted_handshakes: bool = False
+    encrypted_handshakes: Mode = Mode.OFF
     # The heuristic that takes a client talking to many remote addresses at once for a BitTorrent client.
-    peer_behavior: bool = False
+    peer_behavior: Mode = Mode.OFF
     # No default: how many addresses are too many depends on what the clients do, so whoever enables
     # peer_behavior sets it.
     peer_threshold: int | None = None
@@ -78,12 +81,11 @@ class FlowAnalysis:
                 f"{DEFAULT_MARK_MASK:#010x}, not {self.mark_mask!r}"
             )
 
-        for name in ("encrypted_handshakes", "peer_behavior", "log_flows"):
-            if not isinstance(getattr(self, name), bool):
-                raise ConfigError(f"{name} must be true or false, not {getattr(self, name)!r}")
+        if not isinstance(self.log_flows, bool):
+            raise ConfigError(f"log_flows must be true or false, not {self.log_flows!r}")
 
         if self.peer_threshold is None:
-            if self.peer_behavior:
+            if self.peer_behavior is not Mode.OFF:
                 raise ConfigError(
                     "peer_behavior needs peer_threshold: to how many remote addresses a client may talk at once"
                 )
@@ -93,17 +95,23 @@ class FlowAnalysis:
                 f"peer_threshold must be a whole number from 1 to {MAX_PEER_THRESHOLD}, not {self.peer_threshold!r}"
             )
 
-        if self.scope is not Scope.OFF and not (self.encrypted_handshakes or self.peer_behavior):
+        if self.scope is not Scope.OFF and self.encrypted_handshakes is Mode.OFF and self.peer_behavior is Mode.OFF:
             raise ConfigError(
-                "flow_analysis needs a heuristic: set encrypted_handshakes = true, peer_behavior = true or both"
+                'flow_analysis needs a heuristic: set encrypted_handshakes, peer_behavior or both to "observe" '
+                'or "drop"'
             )
+
+    @property
+    def drops(self) -> bool:
+        """Whether a heuristic drops what it finds; unencrypted BitTorrent is dropped then too."""
+        return Mode.DROP in (self.encrypted_handshakes, self.peer_behavior)
 
     @property
     def marks(self) -> Marks:
         """The mark bits, taken from the lowest bits of mark_mask."""
-        seen, decided, bittorrent = _lowest_bits(self.mark_mask, MARK_BITS)
+        seen, decided, bittorrent, drop = _lowest_bits(self.mark_mask, MARK_BITS)
 
-        return Marks(seen, decided, bittorrent)
+        return Marks(seen, decided, bittorrent, drop)
 
 
 NO_FLOW_ANALYSIS = FlowAnalysis()

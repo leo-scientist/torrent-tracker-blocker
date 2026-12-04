@@ -171,6 +171,7 @@ def _daemon_state(path: Path, now: float) -> tuple[bool, str]:
 
     is_running = age <= daemon.STATS_STALE_AFTER
     state = "running" if is_running else f"not running: {path} was last written {age:.0f} seconds ago"
+    modes = f"encrypted_handshakes {stats.encrypted_handshakes}, peer_behavior {stats.peer_behavior}"
     counters = (
         f"{stats.packets} packets judged, {stats.flows_bittorrent} connections taken for BitTorrent "
         f"({stats.bittorrent_by_plaintext} by plaintext, {stats.bittorrent_by_handshake} by handshake, "
@@ -178,7 +179,7 @@ def _daemon_state(path: Path, now: float) -> tuple[bool, str]:
         f"{stats.errors} errors, {stats.overflows} socket overflows"
     )
 
-    return is_running, f"{state}; {counters}"
+    return is_running, f"{state}; {modes}; {counters}"
 
 
 def _add_refresh_arguments(parser: argparse.ArgumentParser, default_output: Path) -> None:

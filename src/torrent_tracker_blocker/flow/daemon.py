@@ -2,10 +2,10 @@
 
 Every packet goes back to the kernel with NF_REPEAT and the "seen" mark bit,
 plus the verdict bits once its flow is decided; the rules then keep the
-verdict in the connection mark. The daemon does the same in both modes: in
-drop mode the filter rules drop what the connection mark calls BitTorrent.
-Client addresses stay in memory unless log_flows is on: the stats file only
-has counters.
+verdict in the connection mark. A BitTorrent verdict carries the "drop" bit
+too when what found it is in drop mode, and the filter rules drop only the
+connections with that bit. Client addresses stay in memory unless log_flows
+is on: the stats file only has the modes and counters.
 """
 
 import ipaddress
@@ -32,7 +32,7 @@ from torrent_tracker_blocker.flow.classify import (
 )
 from torrent_tracker_blocker.flow.netlink import NF_REPEAT, NfQueue, open_socket, remark
 from torrent_tracker_blocker.flow.peers import FLAG_TIME, PEER_WINDOW, PeerBehavior
-from torrent_tracker_blocker.flow.settings import FlowAnalysis
+from torrent_tracker_blocker.flow.settings import FlowAnalysis, Mode
 from torrent_tracker_blocker.flow.state import FlowKey, FlowTable, flow_key
 from torrent_tracker_blocker.measures import Scope
 from torrent_tracker_blocker.rules import replace_file
@@ -58,9 +58,11 @@ FIRST_PEER_PORT = 1024
 
 @dataclass
 class Stats:
-    """The counters of the stats file."""
+    """The stats file: the modes of the heuristics, which status shows, and the counters."""
 
-    # Mutable, unlike everything else: they change with every packet.
+    encrypted_handshakes: Mode = Mode.OFF
+    peer_behavior: Mode = Mode.OFF
+    # Mutable, unlike everything else: the counters change with every packet.
     packets: int = 0
     flows_clean: int = 0
     flows_bittorrent: int = 0
@@ -90,6 +92,8 @@ class Connection:
     client: int
     # The first payload is the one peer_behavior judges.
     has_payload: bool = False
+    # Whether peer_behavior had the client flagged by then.
+    is_flagged: bool = False
 
 
 def _describe(segment: Segment, flow: Flow) -> str:
@@ -108,11 +112,17 @@ class Analyzer:
     """The flow table, the clients of peer_behavior and the counters, and how one packet changes them."""
 
     def __init__(self, flow_analysis: FlowAnalysis) -> None:
-        self.stats = Stats()
+        self.stats = Stats(flow_analysis.encrypted_handshakes, flow_analysis.peer_behavior)
         self._log_flows = flow_analysis.log_flows
-        self._encrypted_handshakes = flow_analysis.encrypted_handshakes
+        self._encrypted_handshakes = flow_analysis.encrypted_handshakes is not Mode.OFF
         threshold = flow_analysis.peer_threshold
-        self._peers = PeerBehavior(threshold) if flow_analysis.peer_behavior and threshold is not None else None
+        is_peer_behavior_on = flow_analysis.peer_behavior is not Mode.OFF
+        self._peers = PeerBehavior(threshold) if is_peer_behavior_on and threshold is not None else None
+        # A flagged client's connection that is halfway through what looks like the handshake waits for its
+        # verdict, when that verdict would drop what peer_behavior would only count.
+        self._waits_for_handshake = (
+            flow_analysis.encrypted_handshakes is Mode.DROP and flow_analysis.peer_behavior is Mode.OBSERVE
+        )
         self._table: FlowTable[FlowKey, Connection] = FlowTable()
 
     def _forget(self, connections: list[Connection]) -> None:
@@ -138,10 +148,10 @@ class Analyzer:
 
         return is_flagged
 
-    def _peer_behavior(self, flow: Flow, segment: Segment, is_from_client: bool, now: float) -> Flow:
-        """The flow after its first payload, once peer_behavior has counted it."""
+    def _is_flagged(self, segment: Segment, is_from_client: bool, now: float) -> bool:
+        """Count the first payload of a connection for peer_behavior; return whether its client is flagged."""
         if self._peers is None:
-            return flow
+            return False
 
         if is_from_client:
             client, remote, remote_port = segment.source, segment.destination, segment.destination_port
@@ -149,23 +159,27 @@ class Analyzer:
             client, remote, remote_port = segment.destination, segment.source, segment.source_port
 
         if remote_port < FIRST_PEER_PORT or is_known_protocol(segment):
-            return flow
+            return False
 
-        if not self._count_peer(self._peers, client, remote, now) or flow.verdict is Verdict.BITTORRENT:
-            return flow
-
-        return Flow(Verdict.BITTORRENT, Detection.PEER_BEHAVIOR)
+        return self._count_peer(self._peers, client, remote, now)
 
     def _advance(self, connection: Connection, side: int, segment: Segment, now: float) -> Connection:
         if segment.length == 0:
             return connection
 
         flow = advance(connection.flow, side, segment, self._encrypted_handshakes)
+        is_flagged = connection.is_flagged
 
         if not connection.has_payload:
-            flow = self._peer_behavior(flow, segment, side == connection.client, now)
+            is_flagged = self._is_flagged(segment, side == connection.client, now)
 
-        return Connection(flow, connection.client, has_payload=True)
+        # The classifier's payload count is only above zero while the handshake may still be completed.
+        is_waiting = self._waits_for_handshake and flow.verdict is Verdict.UNDECIDED and flow.payloads > 0
+
+        if is_flagged and flow.verdict is not Verdict.BITTORRENT and not is_waiting:
+            flow = Flow(Verdict.BITTORRENT, Detection.PEER_BEHAVIOR)
+
+        return Connection(flow, connection.client, has_payload=True, is_flagged=is_flagged)
 
     def _count(self, flow: Flow) -> None:
         if flow.verdict is Verdict.CLEAN:
@@ -182,11 +196,11 @@ class Analyzer:
         else:
             self.stats.bittorrent_by_plaintext += 1
 
-    def _judge(self, data: bytes, now: float) -> Verdict:
+    def _judge(self, data: bytes, now: float) -> Flow | None:
         segment = parse_packet(data)
 
         if segment is None:
-            return Verdict.UNDECIDED
+            return None
 
         key, side = flow_key(segment)
         # Kept even without a payload: the first packet tells which side opened the connection.
@@ -197,17 +211,17 @@ class Analyzer:
         # Only the packet that decides a flow carries the verdict: the rules count it and keep it in the
         # connection mark, and that connection is not queued again.
         if advanced.flow.verdict is connection.flow.verdict:
-            return Verdict.UNDECIDED
+            return None
 
         self._count(advanced.flow)
 
         if self._log_flows:
             logger.info("%s", _describe(segment, advanced.flow))
 
-        return advanced.flow.verdict
+        return advanced.flow
 
-    def judge(self, data: bytes, now: float) -> Verdict:
-        """What one packet adds to the verdict of its flow; UNDECIDED when it decides nothing new."""
+    def judge(self, data: bytes, now: float) -> Flow | None:
+        """The flow of a packet once that packet decides it; None when it decides nothing new."""
         self.stats.packets += 1
 
         try:
@@ -220,7 +234,7 @@ class Analyzer:
             if self.stats.errors == 1:
                 logger.exception("Could not judge a packet; it and others like it go through unjudged")
 
-            return Verdict.UNDECIDED
+            return None
 
     def expire(self, now: float) -> None:
         """Forget the flows and clients that have been quiet for too long."""
@@ -242,16 +256,29 @@ def write_stats(path: Path, stats: Stats) -> None:
     replace_file(path, write)
 
 
+def _read_mode(document: dict[str, object], name: str) -> Mode:
+    value = document.get(name)
+
+    if not isinstance(value, str) or value not in list(Mode):
+        raise ValueError(f"{name} is not a mode: {value!r}")
+
+    return Mode(value)
+
+
 def read_stats(path: Path) -> Stats:
-    """The counters of a stats file; raises ValueError if it is not one the daemon writes."""
+    """The modes and counters of a stats file; raises ValueError if it is not one the daemon writes."""
     document: object = json.loads(path.read_text())
 
     if not isinstance(document, dict):
         raise ValueError("not a JSON object")
 
+    modes = {name: _read_mode(document, name) for name in ("encrypted_handshakes", "peer_behavior")}
     counters: dict[str, int] = {}
 
     for field in fields(Stats):
+        if field.name in modes:
+            continue
+
         value: object = document.get(field.name)
 
         # bool is an int in Python, but true is no counter.
@@ -260,19 +287,36 @@ def read_stats(path: Path) -> Stats:
 
         counters[field.name] = value
 
-    return Stats(**counters)
+    return Stats(modes["encrypted_handshakes"], modes["peer_behavior"], **counters)
 
 
-def _mark_bits(flow_analysis: FlowAnalysis, verdict: Verdict) -> int:
+def _is_dropped(flow_analysis: FlowAnalysis, detection: Detection | None) -> bool:
+    """Whether a BitTorrent connection is dropped: by the mode of what found it.
+
+    Unencrypted BitTorrent has no mode of its own: it is dropped as soon as a
+    heuristic drops.
+    """
+    if detection is Detection.HANDSHAKE:
+        return flow_analysis.encrypted_handshakes is Mode.DROP
+
+    if detection is Detection.PEER_BEHAVIOR:
+        return flow_analysis.peer_behavior is Mode.DROP
+
+    return flow_analysis.drops
+
+
+def _mark_bits(flow_analysis: FlowAnalysis, flow: Flow | None) -> int:
     marks = flow_analysis.marks
 
-    if verdict is Verdict.BITTORRENT:
-        return marks.seen | marks.decided | marks.bittorrent
+    if flow is None:
+        return marks.seen
 
-    if verdict is Verdict.CLEAN:
+    if flow.verdict is Verdict.CLEAN:
         return marks.seen | marks.decided
 
-    return marks.seen
+    bittorrent = marks.seen | marks.decided | marks.bittorrent
+
+    return bittorrent | marks.drop if _is_dropped(flow_analysis, flow.detection) else bittorrent
 
 
 def _count_overflow(stats: Stats) -> None:
@@ -337,7 +381,12 @@ def run(flow_analysis: FlowAnalysis, stats_path: Path = STATS_FILE) -> int:
         with closing(open_socket(RECEIVE_TIMEOUT)) as sock:
             queue = NfQueue(sock, flow_analysis.queue)
             queue.bind(COPY_RANGE)
-            logger.info("Analysing NFQUEUE %d in %s mode", flow_analysis.queue, flow_analysis.mode)
+            logger.info(
+                "Analysing NFQUEUE %d: encrypted_handshakes %s, peer_behavior %s",
+                flow_analysis.queue,
+                flow_analysis.encrypted_handshakes,
+                flow_analysis.peer_behavior,
+            )
 
             try:
                 stats = serve(queue, flow_analysis, stop, stats_path)

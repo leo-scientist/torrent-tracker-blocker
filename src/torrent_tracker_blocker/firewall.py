@@ -19,7 +19,7 @@ from dataclasses import dataclass
 from itertools import pairwise
 from pathlib import Path
 
-from torrent_tracker_blocker.flow.settings import NO_FLOW_ANALYSIS, FlowAnalysis, Mode
+from torrent_tracker_blocker.flow.settings import NO_FLOW_ANALYSIS, FlowAnalysis
 from torrent_tracker_blocker.measures import NO_MEASURES, Measures, Scope
 from torrent_tracker_blocker.names import TrackerName
 from torrent_tracker_blocker.rules import TrackerRule
@@ -112,11 +112,11 @@ FLOW_ANALYSIS_QUEUE_MATCHES = tuple(
     for protocol in ("-p tcp -m tcp ! --tcp-flags SYN SYN", "-p udp")
 )
 FLOW_ANALYSIS_QUEUE_TARGET = "NFQUEUE --queue-num {queue} --queue-bypass"
-# Drop mode: the filter rules that cut off the connections whose mark says BitTorrent, tagged like the
-# rules of the other measures there. The mangle rules have saved the mark by the time filter sees the
-# packet that decided, so that packet goes too. TCP gets a reset, as with tracker_names: both ends give
-# up at once instead of resending into the void until they time out, and the connection tracker closes
-# the connection instead of keeping it open.
+# Drop mode: the filter rules that cut off the connections whose mark says BitTorrent to drop, tagged
+# like the rules of the other measures there; they exist while a heuristic is in drop mode. The mangle
+# rules have saved the mark by the time filter sees the packet that decided, so that packet goes too.
+# TCP gets a reset, as with tracker_names: both ends give up at once instead of resending into the void
+# until they time out, and the connection tracker closes the connection instead of keeping it open.
 FLOW_ANALYSIS_DROPS = (("-p tcp ", "REJECT --reject-with tcp-reset"), ("", "DROP"))
 
 
@@ -246,11 +246,11 @@ def _bits(bits: int) -> str:
 
 
 def _flow_analysis_drops(prefix: str, flow_analysis: FlowAnalysis) -> list[str]:
-    if flow_analysis.mode is not Mode.DROP:
+    if not flow_analysis.drops:
         return []
 
     marks = flow_analysis.marks
-    bittorrent = f"-m connmark --mark {_bits(marks.decided | marks.bittorrent)}"
+    bittorrent = f"-m connmark --mark {_bits(marks.decided | marks.bittorrent | marks.drop)}"
 
     return [
         _measure_drop(chain, f"{protocol}{bittorrent}", FLOW_ANALYSIS_TAG, target)
@@ -261,7 +261,8 @@ def _flow_analysis_drops(prefix: str, flow_analysis: FlowAnalysis) -> list[str]:
 
 def _flow_analysis_rules(chain: str, flow_analysis: FlowAnalysis) -> list[str]:
     marks = flow_analysis.marks
-    verdict = marks.decided | marks.bittorrent
+    bittorrent = marks.decided | marks.bittorrent
+    verdict = bittorrent | marks.drop
     queue = FLOW_ANALYSIS_QUEUE_TARGET.format(queue=flow_analysis.queue)
     rules = [
         # A connection with a final verdict is not queued again.
@@ -272,8 +273,9 @@ def _flow_analysis_rules(chain: str, flow_analysis: FlowAnalysis) -> list[str]:
             FLOW_ANALYSIS_TAG,
             f"CONNMARK --save-mark --nfmask {verdict:#x} --ctmask {verdict:#x}",
         ),
-        # Counts the connections found to be BitTorrent; in drop mode the filter rules drop them.
-        (f"-m mark --mark {_bits(marks.seen | verdict)}", FLOW_ANALYSIS_BITTORRENT_TAG, "RETURN"),
+        # Counts the connections found to be BitTorrent, dropped or not; the filter rules drop those that
+        # carry the drop bit as well.
+        (f"-m mark --mark {_bits(marks.seen | bittorrent)}", FLOW_ANALYSIS_BITTORRENT_TAG, "RETURN"),
         # Judged: on to the rules after ours.
         (f"-m mark --mark {_bits(marks.seen)}", FLOW_ANALYSIS_TAG, "RETURN"),
         *((match, FLOW_ANALYSIS_TAG, queue) for match in FLOW_ANALYSIS_QUEUE_MATCHES),
@@ -331,8 +333,8 @@ def build_apply_script(
     output of its ``iptables -S`` or ``ip6tables -S``, and the rules are of
     that version. ``tracker_names`` are what the tracker_names measure blocks.
     ``current_mangle_rules`` is the listing of the mangle table, where the
-    flow analysis has its chains; in drop mode it adds the rules that drop
-    to the filter chains as well.
+    flow analysis has its chains; while a heuristic is in drop mode it adds
+    the rules that drop to the filter chains as well.
     """
     chains = _own_chains(prefix)
     lines = [*_flow_analysis_script(current_mangle_rules, prefix, flow_analysis), "*filter"]

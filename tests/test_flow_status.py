@@ -10,8 +10,11 @@ from torrent_tracker_blocker import cli
 from torrent_tracker_blocker.firewall import IPV4, IPV6, ChainStatus, FlowAnalysisStatus
 from torrent_tracker_blocker.flow import daemon
 from torrent_tracker_blocker.flow.daemon import Stats
+from torrent_tracker_blocker.flow.settings import Mode
 
 STATS = Stats(
+    encrypted_handshakes=Mode.DROP,
+    peer_behavior=Mode.OBSERVE,
     packets=18210,
     flows_clean=2093,
     flows_bittorrent=41,
@@ -24,8 +27,8 @@ STATS = Stats(
     overflows=4,
 )
 COUNTERS = (
-    "18210 packets judged, 41 connections taken for BitTorrent (12 by plaintext, 21 by handshake, "
-    "8 by peer behavior), 1 clients flagged now, 2 errors, 4 socket overflows"
+    "encrypted_handshakes drop, peer_behavior observe; 18210 packets judged, 41 connections taken for BitTorrent "
+    "(12 by plaintext, 21 by handshake, 8 by peer behavior), 1 clients flagged now, 2 errors, 4 socket overflows"
 )
 FLOW_ANALYSIS = [FlowAnalysisStatus(4, 2093, 41), FlowAnalysisStatus(6, 120, 0)]
 

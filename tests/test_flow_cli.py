@@ -7,13 +7,13 @@ import pytest
 
 from torrent_tracker_blocker import blocklist, cli
 from torrent_tracker_blocker.flow import daemon
-from torrent_tracker_blocker.flow.settings import NO_FLOW_ANALYSIS, FlowAnalysis
+from torrent_tracker_blocker.flow.settings import NO_FLOW_ANALYSIS, FlowAnalysis, Mode
 from torrent_tracker_blocker.measures import Measures, Scope
 from torrent_tracker_blocker.names import TrackerName
 from torrent_tracker_blocker.rules import TrackerRule
 
-FLOW_CONFIG = '[flow_analysis]\nscope = "forward"\nencrypted_handshakes = true\nqueue = 12\n'
-FLOW_ANALYSIS = FlowAnalysis(Scope.FORWARD, encrypted_handshakes=True, queue=12)
+FLOW_CONFIG = '[flow_analysis]\nscope = "forward"\nencrypted_handshakes = "observe"\nqueue = 12\n'
+FLOW_ANALYSIS = FlowAnalysis(Scope.FORWARD, encrypted_handshakes=Mode.OBSERVE, queue=12)
 
 
 @pytest.fixture(autouse=True)
@@ -79,8 +79,8 @@ def test_analyze_without_a_configuration_file_does_nothing(caplog: pytest.LogCap
     ("content", "message"),
     [
         ('[flow_analysis]\nscope = "forward"\n', "flow_analysis needs a heuristic"),
-        ('[flow_analysis]\nmode = "block"\n', 'must be "observe" or "drop"'),
-        ("[flow_analysis]\npeer_behavior = true\n", "peer_behavior needs peer_threshold"),
+        ('[flow_analysis]\npeer_behavior = "block"\n', 'must be "off", "observe" or "drop"'),
+        ('[flow_analysis]\npeer_behavior = "drop"\n', "peer_behavior needs peer_threshold"),
         ("[flow_analysis]\nqueue = -1\n", "queue must be a whole number"),
     ],
 )

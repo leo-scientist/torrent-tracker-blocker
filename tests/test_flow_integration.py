@@ -40,7 +40,7 @@ pytestmark = pytest.mark.skipif(
 
 PREFIX = "tb-flow"
 QUEUE = 7
-FLOW_ANALYSIS = FlowAnalysis(Scope.FORWARD, encrypted_handshakes=True, queue=QUEUE)
+FLOW_ANALYSIS = FlowAnalysis(Scope.FORWARD, encrypted_handshakes=Mode.OBSERVE, queue=QUEUE)
 RULES = [TrackerRule("tcp", 6969, "46.4.109.148")]
 DATA = Path(__file__).parent / "data"
 IP_VERSIONS = [4, 6]
@@ -120,7 +120,7 @@ with socket.socket(socket.AF_INET6 if ":" in address else socket.AF_INET, socket
         sock.sendto(payload, (address, port))
 """
 
-Stop = Callable[[], dict[str, int]]
+Stop = Callable[[], dict[str, object]]
 
 
 def run(*command: str) -> str:
@@ -179,9 +179,8 @@ def config_text(flow_analysis: FlowAnalysis) -> str:
     """The [flow_analysis] section of a configuration file."""
     lines = [
         f'scope = "{flow_analysis.scope}"',
-        f'mode = "{flow_analysis.mode}"',
-        f"encrypted_handshakes = {str(flow_analysis.encrypted_handshakes).lower()}",
-        f"peer_behavior = {str(flow_analysis.peer_behavior).lower()}",
+        f'encrypted_handshakes = "{flow_analysis.encrypted_handshakes}"',
+        f'peer_behavior = "{flow_analysis.peer_behavior}"',
         f"queue = {flow_analysis.queue}",
     ]
 
@@ -216,10 +215,10 @@ def analyzer(tmp_path: Path, flow_analysis: FlowAnalysis) -> Iterator[Stop]:
         assert process.poll() is None and time.monotonic() < deadline, "the daemon did not bind its queue"
         time.sleep(0.05)
 
-    def stop() -> dict[str, int]:
+    def stop() -> dict[str, object]:
         process.send_signal(signal.SIGTERM)
         assert process.wait(SECONDS) == 0
-        stats: dict[str, int] = json.loads(STATS_FILE.read_text())
+        stats: dict[str, object] = json.loads(STATS_FILE.read_text())
         return stats
 
     yield stop
@@ -348,7 +347,7 @@ def test_traffic_passes_while_no_daemon_runs(topology: None, rules: None, ip_ver
     assert (found["decided"], found["bittorrent"]) == (0, 0)
 
 
-@pytest.mark.parametrize("flow_analysis", [FlowAnalysis(Scope.ALL, encrypted_handshakes=True, queue=QUEUE)])
+@pytest.mark.parametrize("flow_analysis", [FlowAnalysis(Scope.ALL, encrypted_handshakes=Mode.OBSERVE, queue=QUEUE)])
 @pytest.mark.parametrize("ip_version", IP_VERSIONS)
 def test_scope_all_covers_the_connections_of_the_host(
     topology: None, rules: None, analyzer: Stop, ip_version: int
@@ -363,7 +362,7 @@ def test_scope_all_covers_the_connections_of_the_host(
     assert found["queued"] == stats["packets"]
 
 
-DROP = FlowAnalysis(Scope.FORWARD, Mode.DROP, encrypted_handshakes=True, queue=QUEUE)
+DROP = FlowAnalysis(Scope.FORWARD, encrypted_handshakes=Mode.DROP, queue=QUEUE)
 
 
 @pytest.mark.parametrize("flow_analysis", [DROP])
@@ -398,6 +397,14 @@ def test_drop_mode_lets_tls_through(topology: None, rules: None, analyzer: Stop,
     assert dropped(ip_version) == 0
 
 
+def unknown_flow(tmp_path: Path) -> Path:
+    """A .flow fixture of an unknown TCP exchange: one payload each way."""
+    path = tmp_path / "unknown.flow"
+    path.write_text(f"> {UNKNOWN.hex()}\n< {UNKNOWN.hex()}\n")
+
+    return path
+
+
 def talk_to_many(ip_version: int) -> None:
     """Send an unknown datagram from the client to one more address than the threshold."""
     addresses = PEER_ADDRESSES[ip_version][: PEER_THRESHOLD + 1]
@@ -407,19 +414,18 @@ def talk_to_many(ip_version: int) -> None:
 @pytest.mark.parametrize(
     "flow_analysis",
     [
-        FlowAnalysis(Scope.FORWARD, mode, peer_behavior=True, peer_threshold=PEER_THRESHOLD, queue=QUEUE)
-        for mode in Mode
+        FlowAnalysis(Scope.FORWARD, peer_behavior=mode, peer_threshold=PEER_THRESHOLD, queue=QUEUE)
+        for mode in (Mode.OBSERVE, Mode.DROP)
     ],
 )
 @pytest.mark.parametrize("ip_version", IP_VERSIONS)
 def test_peer_behavior_takes_the_unknown_connections_of_a_busy_client_for_bittorrent(
     topology: None, rules: None, analyzer: Stop, flow_analysis: FlowAnalysis, tmp_path: Path, ip_version: int
 ) -> None:
-    unknown = tmp_path / "unknown.flow"
-    unknown.write_text(f"> {UNKNOWN.hex()}\n< {UNKNOWN.hex()}\n")
+    unknown = unknown_flow(tmp_path)
     talk_to_many(ip_version)
 
-    if flow_analysis.mode is Mode.DROP:
+    if flow_analysis.peer_behavior is Mode.DROP:
         assert replay_cut(unknown, ip_version) == 0
     else:
         replay(unknown, ip_version)
@@ -430,7 +436,51 @@ def test_peer_behavior_takes_the_unknown_connections_of_a_busy_client_for_bittor
     # The datagram that crossed the threshold and the TCP connection.
     assert (stats["clients_flagged"], stats["bittorrent_by_peer_behavior"], stats["flows_clean"]) == (1, 2, 1)
     assert stats["errors"] == 0
-    assert (dropped(ip_version) > 0) is (flow_analysis.mode is Mode.DROP)
+    assert (dropped(ip_version) > 0) is (flow_analysis.peer_behavior is Mode.DROP)
+
+
+HANDSHAKES_DROP = FlowAnalysis(Scope.FORWARD, Mode.DROP, Mode.OBSERVE, peer_threshold=PEER_THRESHOLD, queue=QUEUE)
+
+
+@pytest.mark.parametrize("flow_analysis", [HANDSHAKES_DROP])
+@pytest.mark.parametrize("ip_version", IP_VERSIONS)
+def test_handshakes_drop_while_peer_behavior_only_counts(
+    topology: None, rules: None, analyzer: Stop, tmp_path: Path, ip_version: int
+) -> None:
+    talk_to_many(ip_version)
+
+    # The flagged client's unknown connection arrives; its encrypted handshake, which peer_behavior would
+    # only count, is cut off at the packet that decides it.
+    replay(unknown_flow(tmp_path), ip_version)
+    assert replay_cut("mse-transmission-to-aria2.flow", ip_version) == 2
+
+    stats = analyzer()
+
+    assert (stats["bittorrent_by_handshake"], stats["bittorrent_by_peer_behavior"], stats["errors"]) == (1, 2, 0)
+    assert (stats["encrypted_handshakes"], stats["peer_behavior"]) == ("drop", "observe")
+    # Every detection is counted, dropped or not.
+    assert counters(ip_version)["bittorrent"] == 3
+    assert dropped(ip_version) >= 1
+
+
+@pytest.mark.parametrize(
+    "flow_analysis",
+    [FlowAnalysis(Scope.FORWARD, Mode.OBSERVE, Mode.DROP, peer_threshold=PEER_THRESHOLD, queue=QUEUE)],
+)
+@pytest.mark.parametrize("ip_version", IP_VERSIONS)
+def test_peer_behavior_drops_while_handshakes_only_count(
+    topology: None, rules: None, analyzer: Stop, tmp_path: Path, ip_version: int
+) -> None:
+    # Before the client is flagged, its encrypted handshake is only counted.
+    replay("mse-transmission-to-aria2.flow", ip_version)
+    talk_to_many(ip_version)
+    assert replay_cut(unknown_flow(tmp_path), ip_version) == 0
+
+    stats = analyzer()
+
+    # The server's address counts too, so the third datagram crosses the threshold.
+    assert (stats["bittorrent_by_handshake"], stats["bittorrent_by_peer_behavior"], stats["errors"]) == (1, 3, 0)
+    assert counters(ip_version)["bittorrent"] == 4
 
 
 @pytest.mark.parametrize("ip_version", IP_VERSIONS)

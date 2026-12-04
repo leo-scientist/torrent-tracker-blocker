@@ -6,17 +6,14 @@ import logging
 import pytest
 from packets import CLEAN_PAYLOADS, CLIENT, TCP, TLS_FLOWS, UDP, build, read_flow, read_payload
 
-from torrent_tracker_blocker.flow.classify import Detection, Verdict
+from torrent_tracker_blocker.flow.classify import Detection, Flow, Verdict
 from torrent_tracker_blocker.flow.daemon import Analyzer, Stats
 from torrent_tracker_blocker.flow.peers import FLAG_TIME, PEER_WINDOW, PeerBehavior
-from torrent_tracker_blocker.flow.settings import FlowAnalysis
+from torrent_tracker_blocker.flow.settings import FlowAnalysis, Mode
 from torrent_tracker_blocker.measures import Scope
 
 THRESHOLD = 3
-PEERS = FlowAnalysis(Scope.FORWARD, peer_behavior=True, peer_threshold=THRESHOLD)
-PEERS_AND_HANDSHAKES = FlowAnalysis(
-    Scope.FORWARD, encrypted_handshakes=True, peer_behavior=True, peer_threshold=THRESHOLD
-)
+PEERS = FlowAnalysis(Scope.FORWARD, peer_behavior=Mode.OBSERVE, peer_threshold=THRESHOLD)
 CLIENT_ADDRESS = ipaddress.ip_address(CLIENT[4]).packed
 PEER_PORT = 40000
 # Neither BitTorrent nor any protocol the classifier knows.
@@ -44,9 +41,14 @@ def connection(
     return [build(TCP_ACK, TCP, source=client, destination=server), *first] if protocol == TCP else first
 
 
+def verdict(flow: Flow | None) -> Verdict:
+    """The verdict that a packet carries back to the kernel."""
+    return Verdict.UNDECIDED if flow is None else flow.verdict
+
+
 def judge(analyzer: Analyzer, packets: list[bytes], now: float = 0.0) -> Verdict:
     """The last verdict on the packets of one connection."""
-    return [analyzer.judge(packet, now) for packet in packets][-1]
+    return [verdict(analyzer.judge(packet, now)) for packet in packets][-1]
 
 
 def flag(analyzer: Analyzer, now: float = 0.0) -> list[Verdict]:
@@ -146,6 +148,7 @@ def test_the_flagged_client_has_its_unknown_connections_taken_for_bittorrent() -
     assert judge(analyzer, connection(UNKNOWN, 100)) is Verdict.BITTORRENT
     assert judge(analyzer, connection(UNKNOWN, 101, protocol=UDP)) is Verdict.BITTORRENT
     assert analyzer.stats == Stats(
+        peer_behavior=Mode.OBSERVE,
         packets=THRESHOLD + 4,
         flows_bittorrent=3,
         bittorrent_by_peer_behavior=3,
@@ -192,7 +195,7 @@ def test_the_side_that_opened_the_connection_is_the_client() -> None:
     for index in range(THRESHOLD + 1):
         ours, theirs = (CLIENT[4], PEER_PORT), (remote(index), next(client_ports))
         analyzer.judge(build(TCP_ACK, TCP, source=theirs, destination=ours), 0.0)
-        assert analyzer.judge(build(UNKNOWN, TCP, source=ours, destination=theirs), 0.0) is Verdict.CLEAN
+        assert judge(analyzer, [build(UNKNOWN, TCP, source=ours, destination=theirs)]) is Verdict.CLEAN
 
     assert judge(analyzer, connection(UNKNOWN, 100, protocol=UDP)) is Verdict.UNDECIDED
     assert analyzer.stats.clients_flagged == 0
@@ -208,13 +211,52 @@ def test_only_the_first_payload_of_a_connection_counts() -> None:
     assert analyzer.stats.clients_flagged == 0
 
 
-def test_the_flag_comes_before_the_handshake() -> None:
-    analyzer = Analyzer(PEERS_AND_HANDSHAKES)
-    flag(analyzer)
-    mse_key = [payload for side, payload in read_flow("mse-libtorrent-to-transmission.flow") if side == ">"][0]
+MSE_PAYLOADS = read_flow("mse-libtorrent-to-transmission.flow")
 
-    assert judge(analyzer, connection(mse_key, 100)) is Verdict.BITTORRENT
+
+@pytest.mark.parametrize(
+    ("encrypted_handshakes", "peer_behavior"),
+    [(Mode.OBSERVE, Mode.OBSERVE), (Mode.DROP, Mode.DROP), (Mode.OBSERVE, Mode.DROP)],
+)
+def test_the_flag_comes_before_the_handshake(encrypted_handshakes: Mode, peer_behavior: Mode) -> None:
+    analyzer = Analyzer(FlowAnalysis(Scope.FORWARD, encrypted_handshakes, peer_behavior, peer_threshold=THRESHOLD))
+    flag(analyzer)
+
+    assert judge(analyzer, connection(MSE_PAYLOADS[0][1], 100)) is Verdict.BITTORRENT
     assert analyzer.stats.bittorrent_by_peer_behavior == 2
+
+
+def exchange(index: int, payloads: list[tuple[str, bytes]]) -> list[bytes]:
+    """A TCP connection from the client to a remote address: the acknowledgement, then the payloads."""
+    client, server = (CLIENT[4], next(client_ports)), (remote(index), PEER_PORT)
+    ends = {">": (client, server), "<": (server, client)}
+
+    return [build(TCP_ACK, TCP, source=client, destination=server)] + [
+        build(payload, TCP, source=ends[side][0], destination=ends[side][1]) for side, payload in payloads
+    ]
+
+
+def test_a_handshake_that_drops_goes_before_a_flag_that_only_counts() -> None:
+    analyzer = Analyzer(FlowAnalysis(Scope.FORWARD, Mode.DROP, Mode.OBSERVE, peer_threshold=THRESHOLD))
+    flag(analyzer)
+
+    # The encrypted handshake of a flagged client is found by what drops it.
+    assert [analyzer.judge(packet, 0.0) for packet in exchange(100, MSE_PAYLOADS)] == [
+        None,
+        None,
+        None,
+        Flow(Verdict.BITTORRENT, Detection.HANDSHAKE),
+        None,
+    ]
+    # What starts like the handshake and ends otherwise is peer_behavior's, once the classifier calls it clean.
+    started = exchange(101, [MSE_PAYLOADS[0], ("<", b"HTTP/1.1 400 Bad Request\r\n\r\n")])
+    assert [verdict(analyzer.judge(packet, 0.0)) for packet in started] == [
+        Verdict.UNDECIDED,
+        Verdict.UNDECIDED,
+        Verdict.BITTORRENT,
+    ]
+    assert judge(analyzer, connection(UNKNOWN, 102)) is Verdict.BITTORRENT
+    assert (analyzer.stats.bittorrent_by_handshake, analyzer.stats.bittorrent_by_peer_behavior) == (1, 3)
 
 
 def test_plaintext_bittorrent_counts_and_keeps_its_detection() -> None:
@@ -228,7 +270,7 @@ def test_plaintext_bittorrent_counts_and_keeps_its_detection() -> None:
 
 
 def test_without_peer_behavior_nothing_is_counted() -> None:
-    analyzer = Analyzer(FlowAnalysis(Scope.FORWARD, encrypted_handshakes=True, peer_threshold=THRESHOLD))
+    analyzer = Analyzer(FlowAnalysis(Scope.FORWARD, encrypted_handshakes=Mode.OBSERVE, peer_threshold=THRESHOLD))
 
     assert flag(analyzer) == [Verdict.UNDECIDED] * (THRESHOLD + 1)
     assert analyzer.stats.clients_flagged == 0
@@ -261,7 +303,9 @@ def test_connections_without_a_payload_do_not_count_as_undecided() -> None:
 @pytest.mark.parametrize("log_flows", [False, True])
 def test_the_flagged_address_is_only_logged_with_log_flows(log_flows: bool, caplog: pytest.LogCaptureFixture) -> None:
     caplog.set_level(logging.INFO)
-    analyzer = Analyzer(FlowAnalysis(Scope.FORWARD, peer_behavior=True, peer_threshold=THRESHOLD, log_flows=log_flows))
+    analyzer = Analyzer(
+        FlowAnalysis(Scope.FORWARD, peer_behavior=Mode.OBSERVE, peer_threshold=THRESHOLD, log_flows=log_flows)
+    )
 
     flag(analyzer)
 
