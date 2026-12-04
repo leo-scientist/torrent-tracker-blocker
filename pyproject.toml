@@ -30,6 +30,11 @@ dev = [
 requires = ["hatchling"]
 build-backend = "hatchling.build"
 
+[tool.uv]
+# Only versions that have been public for a week: the lock file records the window, so every machine
+# and CI resolve with the same one.
+exclude-newer = "7 days"
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 
