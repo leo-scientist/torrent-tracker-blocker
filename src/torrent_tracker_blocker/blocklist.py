@@ -6,6 +6,7 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from torrent_tracker_blocker.firewall import apply_rules
+from torrent_tracker_blocker.flow.settings import NO_FLOW_ANALYSIS, FlowAnalysis
 from torrent_tracker_blocker.measures import NO_MEASURES, Measures, Scope
 from torrent_tracker_blocker.names import TrackerName, build_names, names_path, read_names, write_names
 from torrent_tracker_blocker.parser import build_rules
@@ -105,14 +106,23 @@ def _tracker_names(rule_file: Path, measures: Measures) -> list[TrackerName]:
     return names
 
 
-def load_rule_file(path: Path, chain: str, allow_private: bool = False, measures: Measures = NO_MEASURES) -> bool:
-    """Replace the firewall rules with those from a rule file and the measures; False if it has no rules."""
+def load_rule_file(
+    path: Path,
+    chain: str,
+    allow_private: bool = False,
+    measures: Measures = NO_MEASURES,
+    flow_analysis: FlowAnalysis = NO_FLOW_ANALYSIS,
+) -> bool:
+    """Replace the firewall rules with those from a rule file, the measures and the flow analysis rules.
+
+    False if the file has no rules.
+    """
     rules = read_rules(path, allow_private)
     if not rules:
         logger.error("No rules found in %s; firewall not changed", path)
         return False
 
-    apply_rules(chain, rules, measures, _tracker_names(path, measures))
+    apply_rules(chain, rules, measures, _tracker_names(path, measures), flow_analysis)
     logger.info("Applied %d rules to chains %s-*", len(rules), chain)
 
     return True

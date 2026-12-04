@@ -4,6 +4,7 @@ from pathlib import Path
 import pytest
 
 from torrent_tracker_blocker.config import DEFAULTS, Config, load_config
+from torrent_tracker_blocker.flow.settings import DEFAULT_QUEUE, NO_FLOW_ANALYSIS, FlowAnalysis, Marks, Mode
 from torrent_tracker_blocker.measures import MAX_CONNECTIONS_CEILING, NO_MEASURES, ConfigError, Measures, Scope
 
 SCOPE_COMBINATIONS = list(product(Scope, Scope))
@@ -149,3 +150,88 @@ def test_load_config_rejects_an_invalid_file(tmp_path: Path, content: str | byte
 def test_load_config_reports_a_missing_file(tmp_path: Path) -> None:
     with pytest.raises(FileNotFoundError):
         load_config(tmp_path / "missing.toml")
+
+
+FLOW_ANALYSIS_ON = FlowAnalysis(Scope.FORWARD, encrypted_handshakes=True)
+
+
+@pytest.mark.parametrize(
+    ("content", "flow_analysis"),
+    [
+        ("", NO_FLOW_ANALYSIS),
+        ("[flow_analysis]\n", NO_FLOW_ANALYSIS),
+        ('[flow_analysis]\nscope = "off"\nmode = "observe"\n', NO_FLOW_ANALYSIS),
+        ('[flow_analysis]\nscope = "forward"\nencrypted_handshakes = true\n', FLOW_ANALYSIS_ON),
+        (
+            '[flow_analysis]\nscope = "all"\nmode = "observe"\nencrypted_handshakes = true\nqueue = 0\n'
+            "mark_mask = 0x00000007\nlog_flows = true\n",
+            FlowAnalysis(Scope.ALL, Mode.OBSERVE, True, 0, 7, True),
+        ),
+        ("[flow_analysis]\nqueue = 65535\nmark_mask = 0xffffffff\n", FlowAnalysis(queue=65535, mark_mask=2**32 - 1)),
+        # Settings for later, while the analysis is off.
+        ("[flow_analysis]\nencrypted_handshakes = true\nlog_flows = false\n", FlowAnalysis(encrypted_handshakes=True)),
+        ('flow_analysis = { scope = "forward", encrypted_handshakes = true }\n', FLOW_ANALYSIS_ON),
+    ],
+)
+def test_load_config_reads_the_flow_analysis(tmp_path: Path, content: str, flow_analysis: FlowAnalysis) -> None:
+    assert load_config(write_config(tmp_path, content)) == Config(flow_analysis=flow_analysis)
+
+
+def test_flow_analysis_defaults() -> None:
+    assert DEFAULTS.flow_analysis == NO_FLOW_ANALYSIS
+    assert FlowAnalysis(Scope.OFF, Mode.OBSERVE, False, DEFAULT_QUEUE, 0x0F000000, False) == NO_FLOW_ANALYSIS
+    assert DEFAULT_QUEUE != 0
+    assert NO_FLOW_ANALYSIS.marks == Marks(seen=0x01000000, decided=0x02000000, bittorrent=0x04000000)
+
+
+@pytest.mark.parametrize(
+    ("mark_mask", "marks"),
+    [
+        (0b111, Marks(1, 2, 4)),
+        (0xF0000000, Marks(0x10000000, 0x20000000, 0x40000000)),
+        (0x80010100, Marks(0x100, 0x10000, 0x80000000)),
+    ],
+)
+def test_the_mark_bits_are_the_lowest_of_the_mask(mark_mask: int, marks: Marks) -> None:
+    assert FlowAnalysis(mark_mask=mark_mask).marks == marks
+
+
+@pytest.mark.parametrize(
+    ("content", "message"),
+    [
+        ('[flow-analysis]\nscope = "all"\n', "unknown section or option 'flow-analysis'"),
+        ('flow_analysis = "all"\n', r"'flow_analysis' must be a section: \[flow_analysis\]"),
+        ("[flow_analysis]\npeer_behavior = true\n", r"unknown option 'peer_behavior' in \[flow_analysis\]"),
+        ("[flow_analysis]\nqueues = 5\n", r"unknown option 'queues' in \[flow_analysis\]"),
+        ('[flow_analysis]\nscope = "on"\n', r"scope in \[flow_analysis\] must be .* not 'on'"),
+        ('[flow_analysis]\nscope = "forward"\n', "flow_analysis needs a heuristic: set encrypted_handshakes = true"),
+        (
+            '[flow_analysis]\nscope = "all"\nencrypted_handshakes = false\n',
+            "flow_analysis needs a heuristic: set encrypted_handshakes = true",
+        ),
+        ('[flow_analysis]\nmode = "drop"\n', r'mode = "drop" in \[flow_analysis\] is not supported yet: use "observe"'),
+        ('[flow_analysis]\nmode = "block"\n', r"mode in \[flow_analysis\] must be \"observe\", not 'block'"),
+        ('[flow_analysis]\nmode = "OBSERVE"\n', r"mode in \[flow_analysis\] must be \"observe\", not 'OBSERVE'"),
+        ("[flow_analysis]\nmode = true\n", r"mode in \[flow_analysis\] must be \"observe\", not True"),
+        ('[flow_analysis]\nencrypted_handshakes = "yes"\n', "encrypted_handshakes must be true or false, not 'yes'"),
+        ("[flow_analysis]\nencrypted_handshakes = 1\n", "encrypted_handshakes must be true or false, not 1"),
+        ("[flow_analysis]\nlog_flows = 0\n", "log_flows must be true or false, not 0"),
+        ("[flow_analysis]\nqueue = -1\n", "queue must be a whole number from 0 to 65535, not -1"),
+        ("[flow_analysis]\nqueue = 65536\n", "queue must be a whole number from 0 to 65535, not 65536"),
+        ('[flow_analysis]\nqueue = "5"\n', "queue must be .* not '5'"),
+        ("[flow_analysis]\nqueue = true\n", "queue must be .* not True"),
+        ("[flow_analysis]\nqueue = 1.0\n", "queue must be .* not 1.0"),
+        ("[flow_analysis]\nmark_mask = 0\n", "mark_mask must be a 32-bit number with at least 3 bits set, .* not 0"),
+        ("[flow_analysis]\nmark_mask = 0x3\n", "mark_mask must be .* not 3"),
+        ("[flow_analysis]\nmark_mask = 0x100000000\n", "mark_mask must be .* not 4294967296"),
+        ("[flow_analysis]\nmark_mask = -7\n", "mark_mask must be .* not -7"),
+        ('[flow_analysis]\nmark_mask = "0x0f000000"\n', "mark_mask must be .* such as 0x0f000000, not '0x0f000000'"),
+        ("[flow_analysis]\nmark_mask = true\n", "mark_mask must be .* not True"),
+    ],
+)
+def test_load_config_rejects_invalid_flow_analysis(tmp_path: Path, content: str, message: str) -> None:
+    path = write_config(tmp_path, content)
+
+    with pytest.raises(ConfigError, match=message) as error:
+        load_config(path)
+    assert str(error.value).startswith(f"{path}: ")

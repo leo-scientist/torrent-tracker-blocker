@@ -16,9 +16,9 @@ from torrent_tracker_blocker.firewall import (
     managed_families,
     remove_rules,
 )
+from torrent_tracker_blocker.flow import daemon
 from torrent_tracker_blocker.measures import (
     ConfigError,
-    Measures,
     Scope,
 )
 from torrent_tracker_blocker.rules import InvalidRuleError
@@ -32,7 +32,9 @@ DEFAULT_OUTPUT = Path("trackers.csv")
 STATE_FILE = Path("/var/lib/torrent-tracker-blocker/trackers.csv")
 # Read when it exists, so that `update` and the restore at boot use the same settings.
 DEFAULT_CONFIG = Path("/etc/torrent-tracker-blocker/config.toml")
-# Command line options that override a measure setting of the configuration file.
+# Command line options that override a measure setting of the configuration file. Flow analysis has
+# none: the daemon reads the file too, and an option given to apply alone would let the firewall rules
+# and the daemon disagree on the queue and the mark bits.
 MEASURE_OPTIONS = ("signatures", "connection_limit", "max_connections", "utp", "tracker_names")
 # Public lists of working trackers, refreshed at least daily.
 DEFAULT_SOURCES = (
@@ -67,11 +69,14 @@ def _config(args: argparse.Namespace) -> Config:
     return Config(
         whitelist=config.whitelist if whitelist is None else tuple(whitelist),
         measures=replace(config.measures, **measures),
+        flow_analysis=config.flow_analysis,
     )
 
 
-def _load(path: Path, args: argparse.Namespace, measures: Measures) -> int:
-    return 0 if load_rule_file(path, args.chain, args.allow_private, measures) else 1
+def _load(path: Path, args: argparse.Namespace, config: Config) -> int:
+    is_loaded = load_rule_file(path, args.chain, args.allow_private, config.measures, config.flow_analysis)
+
+    return 0 if is_loaded else 1
 
 
 def _parse(args: argparse.Namespace) -> int:
@@ -79,7 +84,7 @@ def _parse(args: argparse.Namespace) -> int:
 
 
 def _apply(args: argparse.Namespace) -> int:
-    return _load(args.input, args, _config(args).measures)
+    return _load(args.input, args, _config(args))
 
 
 def _update(args: argparse.Namespace) -> int:
@@ -87,7 +92,7 @@ def _update(args: argparse.Namespace) -> int:
     config = _config(args)
     if not _refresh(args, config):
         return 1
-    return _load(args.output, args, config.measures)
+    return _load(args.output, args, config)
 
 
 def _remove(args: argparse.Namespace) -> int:
@@ -96,6 +101,10 @@ def _remove(args: argparse.Namespace) -> int:
     else:
         logger.info("Nothing to remove for chains %s-*", args.chain)
     return 0
+
+
+def _analyze(args: argparse.Namespace) -> int:
+    return daemon.run(_config(args).flow_analysis)
 
 
 def _measure_drops(status: ChainStatus) -> str:
@@ -267,6 +276,14 @@ def _build_parser() -> argparse.ArgumentParser:
         "status", parents=[common, chain], help="show the installed rules and what they dropped"
     )
     status.set_defaults(handler=_status)
+
+    analyze = commands.add_parser(
+        "analyze",
+        parents=[common, config],
+        help="run the flow analysis daemon in the foreground: judge the packets that the rules of the "
+        "[flow_analysis] section of the configuration file queue",
+    )
+    analyze.set_defaults(handler=_analyze)
 
     return parser
 

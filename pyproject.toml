@@ -36,6 +36,8 @@ testpaths = ["tests"]
 [tool.mypy]
 files = ["src", "tests"]
 python_version = "3.11"
+# The package only runs on Linux (netlink, iptables), wherever the checks run.
+platform = "linux"
 strict = true
 
 [tool.ruff]
@@ -50,3 +52,4 @@ select = ["E", "F", "W", "I", "B", "UP", "S", "SIM"]
 # Fixed argv, no shell; every interpolated value is validated first.
 "src/torrent_tracker_blocker/firewall.py" = ["S603", "S607"]
 "tests/test_integration.py" = ["S603", "S607"]
+"tests/test_flow_integration.py" = ["S603", "S607"]

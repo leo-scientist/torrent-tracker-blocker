@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
 
+from torrent_tracker_blocker.flow.settings import NO_FLOW_ANALYSIS, FlowAnalysis, Mode
 from torrent_tracker_blocker.measures import NO_MEASURES, ConfigError, Measures, Scope
 
 # Sections and the options each of them accepts.
@@ -13,7 +14,10 @@ SECTIONS = {
     "connection_limit": ("scope", "max_connections"),
     "utp": ("scope",),
     "tracker_names": ("scope",),
+    "flow_analysis": ("scope", "mode", "encrypted_handshakes", "queue", "mark_mask", "log_flows"),
 }
+# The options of [flow_analysis] that FlowAnalysis checks itself.
+FLOW_ANALYSIS_VALUES = ("encrypted_handshakes", "queue", "mark_mask", "log_flows")
 
 
 @dataclass(frozen=True)
@@ -23,6 +27,8 @@ class Config:
     # Addresses, ranges and lists of them (local files or https:// URLs) that never get a blocking rule.
     whitelist: tuple[str, ...] = ()
     measures: Measures = NO_MEASURES
+    # Only set here, never on the command line: the daemon and the firewall rules must agree on it.
+    flow_analysis: FlowAnalysis = NO_FLOW_ANALYSIS
 
 
 DEFAULTS = Config()
@@ -48,6 +54,26 @@ def _scope(section: dict[str, Any], name: str) -> Scope:
         raise ConfigError(f'scope in [{name}] must be "off", "forward" or "all", not {value!r}')
 
     return Scope(value)
+
+
+def _mode(section: dict[str, Any]) -> Mode:
+    value = section.get("mode", Mode.OBSERVE.value)
+
+    if value == "drop":
+        raise ConfigError('mode = "drop" in [flow_analysis] is not supported yet: use "observe"')
+
+    if not isinstance(value, str) or value not in list(Mode):
+        raise ConfigError(f'mode in [flow_analysis] must be "observe", not {value!r}')
+
+    return Mode(value)
+
+
+def _flow_analysis(section: dict[str, Any]) -> FlowAnalysis:
+    return FlowAnalysis(
+        scope=_scope(section, "flow_analysis"),
+        mode=_mode(section),
+        **{option: section[option] for option in FLOW_ANALYSIS_VALUES if option in section},
+    )
 
 
 def _parse(document: dict[str, Any]) -> Config:
@@ -78,6 +104,7 @@ def _parse(document: dict[str, Any]) -> Config:
             utp=_scope(sections.get("utp", {}), "utp"),
             tracker_names=_scope(sections.get("tracker_names", {}), "tracker_names"),
         ),
+        flow_analysis=_flow_analysis(sections.get("flow_analysis", {})),
     )
 
 

@@ -7,6 +7,7 @@ import pytest
 
 from torrent_tracker_blocker import blocklist, cli, sources
 from torrent_tracker_blocker.firewall import IPV4, IPV6, ChainStatus, Family, FirewallError
+from torrent_tracker_blocker.flow.settings import FlowAnalysis
 from torrent_tracker_blocker.measures import NO_MEASURES, Measures, Scope
 from torrent_tracker_blocker.names import TrackerName
 from torrent_tracker_blocker.rules import TrackerRule
@@ -84,7 +85,9 @@ def applied(
 ) -> Applied:
     calls: Applied = []
 
-    def apply_rules(chain: str, rules: list[TrackerRule], measures: Measures, names: list[TrackerName]) -> None:
+    def apply_rules(
+        chain: str, rules: list[TrackerRule], measures: Measures, names: list[TrackerName], flow: FlowAnalysis
+    ) -> None:
         calls.append((chain, rules))
         applied_measures.append(measures)
         applied_names.append(names)

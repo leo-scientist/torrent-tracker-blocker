@@ -197,12 +197,13 @@ Commands = list[tuple[list[str], str | None]]
 
 @pytest.fixture
 def commands(monkeypatch: pytest.MonkeyPatch) -> Commands:
-    """Record every firewall command with its input; listings report an untouched firewall."""
+    """Record every firewall command with its input; listings report INSTALLED and an empty mangle table."""
     calls: Commands = []
 
     def run(command: list[str], input: str | None = None, **kwargs: object) -> subprocess.CompletedProcess[str]:
         calls.append((command, input))
-        return subprocess.CompletedProcess(command, 0, stdout=INSTALLED if "-S" in command else "", stderr="")
+        is_installed = "-S" in command and "mangle" not in command
+        return subprocess.CompletedProcess(command, 0, stdout=INSTALLED if is_installed else "", stderr="")
 
     monkeypatch.setattr(subprocess, "run", run)
     return calls
@@ -222,12 +223,14 @@ def test_apply_rules_updates_each_ip_version_with_its_own_rules(commands: Comman
     firewall.apply_rules("vpn", [*RULES, *IPV6_RULES])
 
     assert [command for command, _ in commands] == [
-        ["iptables", "-w", "-S"],
-        ["ip6tables", "-w", "-S"],
+        ["iptables", "-w", "-t", "filter", "-S"],
+        ["iptables", "-w", "-t", "mangle", "-S"],
+        ["ip6tables", "-w", "-t", "filter", "-S"],
+        ["ip6tables", "-w", "-t", "mangle", "-S"],
         ["iptables-restore", "-w", "--noflush"],
         ["ip6tables-restore", "-w", "--noflush"],
     ]
-    ipv4_script, ipv6_script = commands[2][1], commands[3][1]
+    ipv4_script, ipv6_script = commands[4][1], commands[5][1]
     assert ipv4_script is not None and ipv6_script is not None
     assert "46.4.109.148/32" in ipv4_script and "2a01:4f8" not in ipv4_script
     assert "2a01:4f8:c17:8f74::2/128" in ipv6_script and "46.4.109.148" not in ipv6_script
@@ -236,7 +239,7 @@ def test_apply_rules_updates_each_ip_version_with_its_own_rules(commands: Comman
 def test_apply_rules_clears_ipv6_chains_when_no_ipv6_rules_are_left(commands: Commands, ipv6_stack: Path) -> None:
     firewall.apply_rules("vpn", RULES)
 
-    command, ipv6_script = commands[3]
+    command, ipv6_script = commands[5]
     assert command[0] == "ip6tables-restore"
     assert ipv6_script is not None
     assert ":vpn-output - [0:0]" in ipv6_script
@@ -250,7 +253,7 @@ def test_apply_rules_skips_ipv6_without_ip6tables(
 
     firewall.apply_rules("vpn", [*RULES, *IPV6_RULES])
 
-    assert [command[0] for command, _ in commands] == ["iptables", "iptables-restore"]
+    assert [command[0] for command, _ in commands] == ["iptables", "iptables", "iptables-restore"]
     assert "IPv6 trackers are not blocked: ip6tables is not installed" in caplog.text
     assert firewall.managed_families() == [firewall.IPV4]
 
@@ -262,7 +265,7 @@ def test_apply_rules_skips_ipv6_without_a_kernel_ipv6_stack(
 
     firewall.apply_rules("vpn", [*RULES, *IPV6_RULES])
 
-    assert [command[0] for command, _ in commands] == ["iptables", "iptables-restore"]
+    assert [command[0] for command, _ in commands] == ["iptables", "iptables", "iptables-restore"]
     assert "IPv6 trackers are not blocked: the kernel has no IPv6 support" in caplog.text
 
 
@@ -278,11 +281,18 @@ def test_apply_rules_is_silent_about_ipv6_when_there_is_nothing_to_block(
 
 def test_remove_rules_covers_both_ip_versions(commands: Commands, ipv6_stack: Path) -> None:
     assert firewall.remove_rules("vpn") is True
-    assert [command[0] for command, _ in commands] == ["iptables", "ip6tables", "iptables-restore", "ip6tables-restore"]
+    assert [command[0] for command, _ in commands] == [
+        "iptables",
+        "iptables",
+        "ip6tables",
+        "ip6tables",
+        "iptables-restore",
+        "ip6tables-restore",
+    ]
 
     commands.clear()
     assert firewall.remove_rules("other") is False
-    assert [command[0] for command, _ in commands] == ["iptables", "ip6tables"]
+    assert [command[0] for command, _ in commands] == ["iptables", "iptables", "ip6tables", "ip6tables"]
 
 
 def test_chain_statuses_cover_both_ip_versions(monkeypatch: pytest.MonkeyPatch, ipv6_stack: Path) -> None:
@@ -663,7 +673,7 @@ def test_apply_rules_installs_the_measures_for_both_ip_versions(
     measures = Measures(signatures, connection_limit, 37, utp, tracker_names)
     firewall.apply_rules("vpn", [*RULES, *IPV6_RULES], measures, NAMES)
 
-    restores = [(command[0], script) for command, script in commands[2:]]
+    restores = [(command[0], script) for command, script in commands[4:]]
     assert [restore for restore, _ in restores] == ["iptables-restore", "ip6tables-restore"]
     for (_, script), ip_version in zip(restores, IP_VERSIONS, strict=True):
         assert script is not None

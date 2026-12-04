@@ -9,7 +9,8 @@ keeps the list current. The command is called `tracker-blocker`.
 
 Optional [additional measures](#additional-measures) also drop the BitTorrent
 traffic that no tracker list covers, such as DHT and connections between
-peers.
+peers, and an optional [flow analysis](#flow-analysis) daemon looks for the
+encrypted connections that no rule can see.
 
 ## Quick start
 
@@ -49,8 +50,9 @@ Read these before relying on the tool:
 - **Trackers only, unless you ask for more.** Clients can still find peers
   through DHT, PEX and trackers that are not on the lists. The
   [additional measures](#additional-measures) close part of that gap, but
-  encrypted BitTorrent connections over TCP stay invisible to them. All of
-  this makes torrenting harder, not impossible.
+  encrypted BitTorrent connections over TCP stay invisible to them. The
+  [flow analysis](#flow-analysis) recognises most of those, but for now only
+  counts them. All of this makes torrenting harder, not impossible.
 - **Shared addresses are blocked too.** About one in seven of the listed
   trackers sits behind a content delivery network such as Cloudflare, on an
   address that a huge number of unrelated sites share. Blocking it cuts those
@@ -71,6 +73,11 @@ Read these before relying on the tool:
   `length`, `connlimit`, `conntrack`, `connbytes` and `comment` matches and
   the `REJECT` target of iptables, which stock distribution kernels provide.
   If one is missing, `update` fails and changes nothing.
+- For the [flow analysis](#flow-analysis), the `mangle` table, the
+  `NFQUEUE` and `CONNMARK` targets, the `connbytes`, `connmark`, `mark`,
+  `addrtype` and `comment` matches, and the kernel's NFQUEUE support
+  (`nfnetlink_queue`), from Linux 3.8 on. Stock distribution kernels have
+  them all.
 
 On distributions that use nftables, `iptables` is the `iptables-nft` front
 end: the rules are stored in nftables (`table ip filter` and
@@ -91,9 +98,11 @@ Without `sudo` rights for a system-wide installation, `uv tool install .` or
 | `remove` | Deletes the chains and the jumps to them. |
 | `parse` | Only downloads the lists and writes the rule file. Needs neither root nor iptables. |
 | `apply` | Only loads an existing rule file into iptables. |
+| `analyze` | Runs the [flow analysis](#flow-analysis) daemon in the foreground. |
 
 Every command accepts `-q`/`--quiet` to print errors only, and all but `parse`
-accept `-c`/`--chain CHAIN` to use chains other than `tracker-blocker-*`.
+and `analyze` accept `-c`/`--chain CHAIN` to use chains other than
+`tracker-blocker-*`.
 
 ### update
 
@@ -194,14 +203,16 @@ Running it again replaces the previous rules. Each IP version is changed in a
 single `iptables-restore` transaction: an invalid rule file or an iptables
 error leaves its firewall exactly as it was, and rules outside these chains
 are never touched. IPv4 is applied first; if the IPv6 transaction then fails,
-the command reports the error and IPv6 keeps its previous rules.
+the command reports the error and IPv6 keeps its previous rules. The
+[flow analysis](#flow-analysis) has chains in the `mangle` table as well,
+which are committed on their own, just before the others.
 
 ## Configuration
 
 Settings that the daily update and the restore at boot must share live in
-`/etc/torrent-tracker-blocker/config.toml`, which `update`, `parse` and
-`apply` read. The file is optional, and whatever it leaves out keeps its
-default:
+`/etc/torrent-tracker-blocker/config.toml`, which `update`, `parse`,
+`apply` and `analyze` read. The file is optional, and whatever it leaves out
+keeps its default:
 
 ```toml
 # Addresses that never get a blocking rule: here the ranges that Cloudflare
@@ -225,6 +236,10 @@ scope = "forward"
 
 [tracker_names]
 scope = "forward"
+
+[flow_analysis]
+scope = "forward"
+encrypted_handshakes = true
 ```
 
 | Setting | Command line | Values | Default |
@@ -235,6 +250,12 @@ scope = "forward"
 | `max_connections` in `[connection_limit]` | `--max-connections` | A whole number from 1 to 4294967295. | None: it must be set once the limit is on. |
 | `scope` in `[utp]` | `--utp` | `"off"`, `"forward"` or `"all"`. | `"off"` |
 | `scope` in `[tracker_names]` | `--tracker-names` | `"off"`, `"forward"` or `"all"`. | `"off"` |
+| `scope` in `[flow_analysis]` | None | `"off"`, `"forward"` or `"all"`, see [Flow analysis](#flow-analysis). | `"off"` |
+| `mode` in `[flow_analysis]` | None | `"observe"`: count, drop nothing. | `"observe"` |
+| `encrypted_handshakes` in `[flow_analysis]` | None | `true` or `false`: recognise the encrypted handshake. It has to be `true` once the flow analysis is on. | `false` |
+| `queue` in `[flow_analysis]` | None | The NFQUEUE number, from 0 to 65535. | `6881` |
+| `mark_mask` in `[flow_analysis]` | None | The mark bits that belong to the flow analysis: a number with at least 3 bits set, best written in hex. | `0x0f000000` |
+| `log_flows` in `[flow_analysis]` | None | `true` or `false`: log the addresses of every connection the daemon decides on. | `false` |
 
 To create the file and put it into effect:
 
@@ -247,7 +268,10 @@ sudo tracker-blocker update
 How the file is read:
 
 - `--config FILE` reads another file instead of the default one.
-- A command line option overrides the setting of the same name.
+- A command line option overrides the setting of the same name. The flow
+  analysis has none: its rules and its daemon must agree on the queue and
+  the mark bits, so both read them from the file, and an option given to
+  `apply` alone would set them apart.
 - `whitelist` has to stand above the first `[section]`. That is how TOML
   works: below a section header it would belong to that section, and is
   rejected there.
@@ -256,7 +280,8 @@ How the file is read:
   the command line.
 - An unknown option or a value that cannot be used fails the command before
   anything is downloaded or changed. The restore at boot reads the same file,
-  so run `update` after every edit to see that it is accepted.
+  so run `update` after every edit to see that it is accepted. After an edit
+  of `[flow_analysis]`, also restart the daemon.
 
 ### Whitelist
 
@@ -306,7 +331,7 @@ too, so they are off until you enable them.
 |---|---|---|
 | `signatures` | Unencrypted BitTorrent packets, wherever they go: peer handshakes (TCP and uTP), DHT queries and responses, connection requests to UDP trackers and announces to HTTP trackers. | The start of every packet is searched, which takes CPU time on a busy gateway. Another program's packet that happens to begin with the same bytes is dropped as well. Encrypted peer connections and HTTPS trackers are not seen. |
 | `connection_limit` | New connections of an address that already has more than `max_connections` open, counting every protocol together. | It slows torrents down instead of blocking them, and it slows down everything else that opens many connections at once: several devices behind one address, download managers, crawlers. |
-| `utp` | Requests to open a uTP connection, the UDP transport that clients prefer between peers. Encrypted connections are caught too: the encryption starts inside the connection, after the request. | Another program's UDP packet that carries exactly 20 bytes starting with `41 00` is dropped as well. Clients do not give up: libtorrent, for one, falls back to TCP with encryption once uTP fails, so this pushes torrents onto TCP rather than stopping them. Only the `signatures` see the TCP connections that follow, and only the unencrypted ones. |
+| `utp` | Requests to open a uTP connection, the UDP transport that clients prefer between peers. Encrypted connections are caught too: the encryption starts inside the connection, after the request. | Another program's UDP packet that carries exactly 20 bytes starting with `41 00` is dropped as well. Clients do not give up: libtorrent, for one, falls back to TCP with encryption once uTP fails, so this pushes torrents onto TCP rather than stopping them. The `signatures` see the TCP connections that follow only when they are unencrypted; the [flow analysis](#flow-analysis) recognises the encrypted ones, but for now only counts them. |
 | `tracker_names` | Connections to HTTPS trackers, recognised by the host name that the client sends in clear when it opens the connection (TLS SNI), on the port of the tracker's URL. They are reset rather than dropped, so that the client gives up at once. The names come from the [names file](#names-file-format), whatever addresses they resolve to. | Everything else on the tracker's host name and port is cut off as well, such as a website on `https://tracker.example.org/`. The first five packets the client sends in every connection to one of these ports, usually 443, are searched once per name, which takes CPU time on a busy gateway. Connections that do not show the name are not seen: those with Encrypted Client Hello (ECH), and HTTP/3, whose first message travels encrypted over QUIC. Nor is a name that is split between two TCP segments, which happens in about 3% of Chromium's connections. |
 
 Each measure has a `scope`:
@@ -340,6 +365,154 @@ On the command line: `--signatures SCOPE`, `--connection-limit SCOPE`,
 `--max-connections N`, `--utp SCOPE` and `--tracker-names SCOPE`, accepted by
 `update` and `apply`.
 
+## Flow analysis
+
+Encrypted BitTorrent connections (Message Stream Encryption, MSE) hide every
+byte that the [signatures](#additional-measures) look for. What they cannot
+hide is the shape of their handshake. The flow analysis is a daemon,
+`tracker-blocker analyze`, to which the kernel hands the first packets of
+each connection, and which recognises that shape.
+
+It is off by default, and for now it only observes: it counts the
+connections it takes for BitTorrent and drops nothing. A later version adds
+a mode that drops them; until then, the counts show what it would hit.
+
+### How it works
+
+- `apply` and `update` add rules that send the first 12 packets of each TCP
+  and UDP connection, both directions together, to an NFQUEUE. SYN and
+  SYN-ACK are left out: they carry no payload.
+- The daemon judges each packet and sends it back. It recognises at once:
+  - other protocols, which make the connection clean: TLS, HTTP, SSH, QUIC,
+    WireGuard, DNS, STUN, DTLS and OpenVPN;
+  - unencrypted BitTorrent: peer handshakes, announces to HTTP trackers,
+    DHT messages, connection requests to UDP trackers and uTP connection
+    requests. uTP runs MSE inside the connection, after the request, so
+    that request gives encrypted uTP connections away too.
+- With `encrypted_handshakes`, it takes a TCP connection for BitTorrent when
+  its first payloads look like the MSE handshake: 96 to 608 bytes of random
+  data from the side that sent first, then 96 to 608 bytes of random data
+  from the other side, then at least 56 bytes of random data from the first
+  side again, strictly in that order. Data looks random when it has about
+  as many distinct byte values as random bytes of that length would have;
+  text and protocol headers have far fewer. Anything else makes the
+  connection clean.
+- Once a connection is decided, its verdict goes into the connection mark
+  and the rest of the connection skips the daemon. UDP is judged datagram by
+  datagram until one decides, because clients send uTP, DHT and tracker
+  packets over one socket.
+
+The encrypted connections in the [captures](tests/data/README.md), between
+libtorrent (qBittorrent), Transmission and aria2 in both directions, are
+all recognised after their third payload.
+
+### Risks
+
+Taking other traffic for BitTorrent is a medium risk. Protocols that look
+random from their first byte and happen to fit the sizes are taken for
+BitTorrent as well: Shadowsocks, obfs4, VMess and some games and VPNs. The
+first packet of a Shadowsocks connection always fits; whether the connection
+is taken for BitTorrent depends on the answer: a server that answers with
+96 to 608 bytes, to which the client sends at least 56 more, looks exactly
+like the handshake. In observe mode this only makes the counts too high.
+Read them before you rely on them.
+
+What it misses: connections whose handshake falls outside the first 12
+packets (heavy retransmission), connections that were open before the rules
+were installed, IPv6 packets with extension headers, and everything while
+the daemon is not running. One handshake in a few thousand fails the
+randomness test and is taken for clean.
+
+### Fail-open
+
+The analysis must never take the network down:
+
+- While no daemon runs, the queue rules let packets through
+  (`--queue-bypass`).
+- When the daemon falls behind and its queue fills up, or the kernel cannot
+  hand a packet over, the kernel lets the packet through.
+- A packet that the daemon cannot parse or judge goes through, and is
+  counted as an error.
+- The daemon only ever sends a packet back to go through the table again,
+  with a mark bit that tells the rules it has been seen. It never accepts
+  one outright, which would skip the rest of the table.
+
+The rules are in the `mangle` table, in chains of the same names as the
+others (`tracker-blocker-forward`, ...). The kernel lets a packet that it
+cannot queue through as if the rule had accepted it, which skips the rest of
+the table: in `filter` that would be the firewall's own rules after ours. In
+`mangle` the packet only skips the `mangle` rules after ours, and only while
+no daemon runs or its queue is full; SYN and SYN-ACK, which MSS clamping
+needs, are never queued.
+
+What it costs: each queued packet takes a round trip through the daemon, in
+user space. Clean connections are usually decided on their first payload,
+so most connections send it 2 to 4 packets. The analysis itself handles
+about 300,000 packets per second on one core of a laptop; the kernel round
+trip costs more than that.
+
+### Privacy
+
+Addresses stay in the daemon's memory, for as long as it needs to decide
+on a connection. It writes only counters, every 5 seconds and when it stops,
+to `/run/torrent-tracker-blocker/flow-stats.json`:
+
+```json
+{
+  "packets": 18210,
+  "flows_clean": 2093,
+  "flows_bittorrent": 41,
+  "flows_undecided": 7,
+  "errors": 0,
+  "overflows": 0
+}
+```
+
+`flows_undecided` counts the connections that sent payload but stopped
+before a verdict, `errors` the packets that went through unjudged, and
+`overflows` the times the kernel had to let packets through because the
+daemon fell behind. With `log_flows = true`, the daemon also logs every
+connection it decides on, with both addresses and ports, to the journal.
+
+### Setting it up
+
+1. Configure it in the [configuration file](#configuration); it has no
+   command line options:
+
+   ```toml
+   [flow_analysis]
+   scope = "forward"
+   encrypted_handshakes = true
+   ```
+
+2. Install the rules with `sudo tracker-blocker update` (or `apply`), as for
+   the measures.
+3. Start the daemon: `sudo systemctl enable --now
+   tracker-blocker-analyze.service`, or `sudo tracker-blocker analyze` in a
+   terminal. It runs as an unprivileged user with only `CAP_NET_ADMIN`, so
+   the configuration file has to be readable by everyone, which is the
+   default. It exits at once, successfully, while the flow analysis is off.
+4. Read the counters in the stats file. The rule tagged
+   `tracker-blocker:flow_analysis:bittorrent` counts the connections taken
+   for BitTorrent too:
+   `sudo iptables -t mangle -v -S tracker-blocker-forward`.
+
+`scope` works as for the measures: `forward` inspects only what the host
+forwards, `all` the host's own connections as well. Traffic between the host
+and its own addresses is never inspected.
+
+The rules and the daemon have to agree on two settings:
+
+- `queue`: the NFQUEUE number. The default, 6881, stays clear of the low
+  numbers that Suricata, Snort and most examples use. If another program has
+  the queue, the daemon fails to start with "Operation not permitted".
+- `mark_mask`: the packet and connection mark bits that the analysis may
+  use. It uses the lowest three bits of the mask: with the default
+  `0x0f000000`, `0x01000000` marks a packet the daemon has seen,
+  `0x02000000` a decided connection and `0x04000000` a BitTorrent
+  connection. Other programs use marks too, such as kube-proxy, Calico,
+  Tailscale and wg-quick: pick bits that none of them uses on the host.
+
 ## Automatic updates
 
 The units in [`systemd/`](systemd) are installed in the quick start:
@@ -348,9 +521,10 @@ The units in [`systemd/`](systemd) are installed in the quick start:
 |---|---|
 | `tracker-blocker-update.timer` | Runs `tracker-blocker update --quiet` once a day. |
 | `tracker-blocker-restore.service` | Loads the saved rule file (and the names file next to it) at boot, because iptables rules do not survive a reboot. |
+| `tracker-blocker-analyze.service` | Runs the [flow analysis](#flow-analysis) daemon. Not enabled in the quick start. |
 
-Both units read the [configuration file](#configuration), so the whitelist
-and the additional measures are set there. For the other options, for example
+All three read the [configuration file](#configuration), so the whitelist,
+the additional measures and the flow analysis are set there. For the other options, for example
 a tracker list of your own, override the command with
 `sudo systemctl edit tracker-blocker-update.service`:
 
@@ -410,6 +584,11 @@ add to it. The worst a downloaded one can do is to name so much that fewer
 trackers are blocked; if it names everything, `update` fails and keeps the
 previous rules. Like the tracker lists, remote whitelists are only read over
 HTTPS.
+
+**The flow analysis daemon** reads packets that anyone can send. It checks
+every length and offset before it uses it, lets through what it cannot
+parse, keeps a bounded number of connections in memory, and runs without
+root, with `CAP_NET_ADMIN` only.
 
 **The configuration file** is yours and is trusted as it is. Keep it writable
 by root only: whoever can edit it can switch the blocking off.
@@ -481,8 +660,14 @@ src/torrent_tracker_blocker/
 ├── parser.py     tracker URLs -> rules (DNS resolution)
 ├── names.py      host names of HTTPS trackers and the names file
 ├── rules.py      rule model, validation and CSV I/O
-└── firewall.py   iptables-restore scripts and chain status
-systemd/          units for daily updates and restoring rules at boot
+├── firewall.py   iptables-restore scripts and chain status
+└── flow/         the flow analysis
+    ├── settings.py  its settings and mark bits
+    ├── netlink.py   NFQUEUE client over raw netlink
+    ├── classify.py  packet parsing and the verdict on a flow
+    ├── state.py     the bounded table of flows
+    └── daemon.py    the loop, signals and the stats file
+systemd/          units for daily updates, restoring rules at boot and the flow analysis
 ```
 
 ## License

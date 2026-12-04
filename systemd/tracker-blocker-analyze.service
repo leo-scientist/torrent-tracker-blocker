@@ -1,0 +1,37 @@
+[Unit]
+Description=Analyse the first packets of connections for encrypted BitTorrent
+Documentation=https://github.com/leo-scientist/torrent-tracker-blocker
+# Either order is safe: while no daemon listens, the queue rules let packets through (--queue-bypass).
+After=tracker-blocker-restore.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/tracker-blocker analyze
+Restart=on-failure
+RestartSec=5
+# Binding a queue needs CAP_NET_ADMIN and nothing else, not even root.
+DynamicUser=yes
+CapabilityBoundingSet=CAP_NET_ADMIN
+AmbientCapabilities=CAP_NET_ADMIN
+NoNewPrivileges=yes
+# The stats file, /run/torrent-tracker-blocker/flow-stats.json.
+RuntimeDirectory=torrent-tracker-blocker
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_NETLINK AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

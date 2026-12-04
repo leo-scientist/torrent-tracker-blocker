@@ -1,0 +1,206 @@
+import errno
+import json
+import logging
+import signal
+import threading
+from pathlib import Path
+
+import pytest
+from packets import UDP, ack, build, build_flow, packet_message, read_payload
+
+from torrent_tracker_blocker.flow import daemon
+from torrent_tracker_blocker.flow.classify import Verdict
+from torrent_tracker_blocker.flow.daemon import Analyzer, Stats, serve
+from torrent_tracker_blocker.flow.netlink import NF_REPEAT, Packet, Received
+from torrent_tracker_blocker.flow.settings import FlowAnalysis
+from torrent_tracker_blocker.measures import Scope
+
+FLOW_ANALYSIS = FlowAnalysis(scope=Scope.FORWARD, encrypted_handshakes=True)
+SEEN, DECIDED, BITTORRENT = 0x01000000, 0x02000000, 0x04000000
+# Bits that other programs set, outside the default mark_mask.
+FOREIGN = 0xF0000ABC
+MSE = build_flow("mse-libtorrent-to-transmission.flow")
+TLS = build_flow("tls-clienthello-curl.flow", client_port=40000)
+
+
+class FakeQueue:
+    """Hands out the given receives, then sets the stop event; records the verdicts."""
+
+    number = 6881
+
+    def __init__(self, stop: threading.Event, *receives: list[bytes] | Exception) -> None:
+        self.stop = stop
+        self.receives = list(receives)
+        self.verdicts: list[tuple[int, int, int]] = []
+        self.packet_ids = iter(range(1, 1000))
+
+    def receive(self) -> Received:
+        if not self.receives:
+            self.stop.set()
+            raise TimeoutError
+
+        answer = self.receives.pop(0)
+
+        if isinstance(answer, Exception):
+            raise answer
+
+        return Received(tuple(Packet(next(self.packet_ids), 2, FOREIGN, data) for data in answer))
+
+    def verdict(self, packet_id: int, verdict: int, mark: int) -> None:
+        self.verdicts.append((packet_id, verdict, mark))
+
+
+def run_queue(tmp_path: Path, *receives: list[bytes] | Exception, flow: FlowAnalysis = FLOW_ANALYSIS) -> FakeQueue:
+    stop = threading.Event()
+    queue = FakeQueue(stop, *receives)
+    serve(queue, flow, stop, tmp_path / "stats.json")  # type: ignore[arg-type]
+    return queue
+
+
+def read_stats(tmp_path: Path) -> dict[str, int]:
+    stats: dict[str, int] = json.loads((tmp_path / "stats.json").read_text())
+    return stats
+
+
+def test_the_analyzer_returns_a_verdict_only_with_the_packet_that_decides() -> None:
+    analyzer = Analyzer(FLOW_ANALYSIS)
+
+    assert [analyzer.judge(packet, 0.0) for packet in MSE] == [
+        Verdict.UNDECIDED,
+        Verdict.UNDECIDED,
+        Verdict.BITTORRENT,
+        Verdict.UNDECIDED,
+    ]
+    assert [analyzer.judge(packet, 0.0) for packet in TLS] == [Verdict.CLEAN, Verdict.UNDECIDED]
+    assert analyzer.stats == Stats(packets=6, flows_clean=1, flows_bittorrent=1)
+
+
+def test_the_analyzer_counts_flows_that_leave_undecided() -> None:
+    analyzer = Analyzer(FLOW_ANALYSIS)
+    analyzer.judge(MSE[0], 0.0)
+    analyzer.judge(TLS[0], 0.0)
+    analyzer.judge(build(b""), 0.0)
+
+    analyzer.expire(1000.0)
+
+    assert analyzer.stats == Stats(packets=3, flows_clean=1, flows_undecided=1)
+
+
+def test_a_packet_that_breaks_the_analysis_goes_through_and_is_counted(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    def advance(*args: object) -> None:
+        raise IndexError("a bug")
+
+    monkeypatch.setattr(daemon, "advance", advance)
+    analyzer = Analyzer(FLOW_ANALYSIS)
+
+    assert [analyzer.judge(packet, 0.0) for packet in MSE] == [Verdict.UNDECIDED] * 4
+    assert analyzer.stats == Stats(packets=4, errors=4)
+    # Logged once, not for every packet.
+    assert caplog.text.count("Could not judge a packet") == 1
+
+
+def test_every_packet_goes_back_with_repeat_and_keeps_the_marks_of_others(tmp_path: Path) -> None:
+    queue = run_queue(tmp_path, MSE[:2], MSE[2:] + TLS, [b"not a packet"])
+
+    assert queue.verdicts == [
+        (1, NF_REPEAT, FOREIGN | SEEN),
+        (2, NF_REPEAT, FOREIGN | SEEN),
+        (3, NF_REPEAT, FOREIGN | SEEN | DECIDED | BITTORRENT),
+        (4, NF_REPEAT, FOREIGN | SEEN),
+        (5, NF_REPEAT, FOREIGN | SEEN | DECIDED),
+        (6, NF_REPEAT, FOREIGN | SEEN),
+        (7, NF_REPEAT, FOREIGN | SEEN),
+    ]
+    assert read_stats(tmp_path) == {
+        "packets": 7,
+        "flows_clean": 1,
+        "flows_bittorrent": 1,
+        "flows_undecided": 0,
+        "errors": 0,
+        "overflows": 0,
+    }
+
+
+def test_the_marks_follow_the_mark_mask(tmp_path: Path) -> None:
+    flow = FlowAnalysis(scope=Scope.ALL, encrypted_handshakes=True, mark_mask=0x00F0_0100)
+    queue = run_queue(tmp_path, [build(read_payload("dht-query-libtorrent.bin"), UDP)], flow=flow)
+
+    assert queue.verdicts == [(1, NF_REPEAT, (FOREIGN & ~0x00F00100) | 0x00300100)]
+
+
+def test_overflows_and_kernel_errors_are_counted_and_the_daemon_goes_on(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    overflow = OSError(errno.ENOBUFS, "No buffer space available")
+
+    queue = run_queue(tmp_path, overflow, TimeoutError(), overflow, TLS[:1])
+
+    assert queue.verdicts == [(1, NF_REPEAT, FOREIGN | SEEN | DECIDED)]
+    assert read_stats(tmp_path)["overflows"] == 2
+    assert caplog.text.count("overflowed") == 1
+
+
+def test_other_receive_errors_stop_the_daemon(tmp_path: Path) -> None:
+    with pytest.raises(OSError, match="Bad file descriptor"):
+        run_queue(tmp_path, OSError(errno.EBADF, "Bad file descriptor"))
+
+
+def test_addresses_are_only_logged_with_log_flows(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.INFO)
+    run_queue(tmp_path, MSE + TLS)
+    assert "10.77.0" not in caplog.text
+
+    run_queue(tmp_path, MSE + TLS, flow=FlowAnalysis(Scope.FORWARD, encrypted_handshakes=True, log_flows=True))
+    assert "tcp 10.77.0.3:51413 - 10.77.0.2:6881: bittorrent" in caplog.text
+    assert "tcp 10.77.0.3:40000 - 10.77.0.2:6881: clean" in caplog.text
+    assert len(caplog.records) == 2
+
+
+def test_run_does_nothing_while_flow_analysis_is_off(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.INFO)
+
+    assert daemon.run(FlowAnalysis(), tmp_path / "stats.json") == 0
+    assert "Flow analysis is off" in caplog.text
+    assert not (tmp_path / "stats.json").exists()
+
+
+class SignallingSocket:
+    """Acknowledges every request; the first receive after the bind brings MSE packets and a SIGTERM."""
+
+    def __init__(self) -> None:
+        self.sent: list[bytes] = []
+        self.is_closed = False
+        self.receives = 0
+
+    def send(self, data: bytes, /) -> int:
+        self.sent.append(data)
+        return len(data)
+
+    def recv(self, size: int, /) -> bytes:
+        self.receives += 1
+        sequence = int.from_bytes(self.sent[-1][8:12], "little")
+
+        if self.receives == 2:
+            signal.raise_signal(signal.SIGTERM)
+            return packet_message(1, 0, MSE[0])
+
+        return ack(sequence)
+
+    def close(self) -> None:
+        self.is_closed = True
+
+
+def test_run_binds_judges_and_unbinds_on_sigterm(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    sock = SignallingSocket()
+    monkeypatch.setattr(daemon, "open_socket", lambda timeout: sock)
+    handler = signal.getsignal(signal.SIGTERM)
+
+    assert daemon.run(FLOW_ANALYSIS, tmp_path / "stats.json") == 0
+
+    # Bind, the verdict on the packet, unbind.
+    assert [int.from_bytes(message[4:6], "little") & 0xFF for message in sock.sent] == [2, 1, 2]
+    assert sock.is_closed
+    assert read_stats(tmp_path)["packets"] == 1
+    assert signal.getsignal(signal.SIGTERM) is handler

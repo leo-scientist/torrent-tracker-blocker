@@ -1,8 +1,11 @@
 """Sync tracker rules and the optional measures into dedicated iptables and ip6tables chains.
 
-Every change to one IP version is one ``iptables-restore --noflush``
-transaction: its firewall ends up either fully updated or untouched, and rules
-outside our chains are never modified.
+Every change to one IP version is one ``iptables-restore --noflush`` run, and
+rules outside our chains are never modified. The filter table, where the
+blocking rules are, ends up either fully updated or untouched. The flow
+analysis has chains of the same names in the mangle table, which come first in
+the run and are committed on their own: if the filter table then fails, they
+are already updated.
 """
 
 import ipaddress
@@ -16,6 +19,7 @@ from dataclasses import dataclass
 from itertools import pairwise
 from pathlib import Path
 
+from torrent_tracker_blocker.flow.settings import NO_FLOW_ANALYSIS, FlowAnalysis
 from torrent_tracker_blocker.measures import NO_MEASURES, Measures, Scope
 from torrent_tracker_blocker.names import TrackerName
 from torrent_tracker_blocker.rules import TrackerRule
@@ -26,6 +30,8 @@ BUILTIN_CHAINS = ("INPUT", "OUTPUT", "FORWARD")
 # iptables limits chain names to 28 characters; the longest suffix is "-forward".
 CHAIN_PREFIX_PATTERN = re.compile(r"[A-Za-z0-9_.-]{1,20}")
 JUMP_FLAGS = ("-j", "-g")
+# Traffic between this host and its own addresses, per built-in chain.
+LOCAL_EXEMPTIONS = {"INPUT": "-m addrtype --src-type LOCAL", "OUTPUT": "-m addrtype --dst-type LOCAL"}
 # Present whenever the kernel has an IPv6 stack, even if no interface uses it.
 IPV6_STACK = Path("/proc/net/if_inet6")
 # What gives BitTorrent away in a packet that is not encrypted. Every signature opens the payload,
@@ -83,6 +89,29 @@ SIGNATURE_HOST_CHAINS = ("INPUT", "OUTPUT")
 CONNECTION_LIMIT_HOST_CHAINS = ("OUTPUT",)
 # The client sends the server name, so INPUT would only see the connections to a server on this host.
 TRACKER_NAMES_HOST_CHAINS = ("OUTPUT",)
+# Flow analysis: the rules that send the first packets of each connection to the daemon, and keep its
+# verdict in the connection mark. They are in the mangle table, not with the others: when no daemon
+# listens on the queue, or its queue is full, the kernel lets a queued packet through as if the rule
+# had accepted it, which skips the rest of the table. In filter that would skip the user's own rules
+# after ours; in mangle it only skips the mangle rules after ours, and filter still sees the packet.
+FLOW_ANALYSIS_TABLE = "mangle"
+FILTER_TABLE = "filter"
+FLOW_ANALYSIS_TAG = "tracker-blocker:flow_analysis"
+# The rule that counts the connections found to be BitTorrent.
+FLOW_ANALYSIS_BITTORRENT_TAG = "tracker-blocker:flow_analysis:bittorrent"
+# The daemon has to see both directions of a connection.
+FLOW_ANALYSIS_HOST_CHAINS = ("INPUT", "OUTPUT")
+# The heuristic needs the first three payloads of a connection. With the handshake and the
+# acknowledgements in between they come within the first 8 packets of both directions together; 4 more
+# leave room for retransmissions. Decided connections stop being queued long before.
+FLOW_ANALYSIS_PACKETS = 12
+# Neither SYN nor SYN-ACK carries a payload. Leaving them out also keeps them from skipping the mangle
+# rules after ours, such as MSS clamping, while no daemon runs.
+FLOW_ANALYSIS_QUEUE_MATCHES = tuple(
+    f"{protocol} -m connbytes --connbytes 0:{FLOW_ANALYSIS_PACKETS} --connbytes-dir both --connbytes-mode packets"
+    for protocol in ("-p tcp -m tcp ! --tcp-flags SYN SYN", "-p udp")
+)
+FLOW_ANALYSIS_QUEUE_TARGET = "NFQUEUE --queue-num {queue} --queue-bypass"
 
 
 class FirewallError(Exception):
@@ -147,13 +176,17 @@ def _delete_jumps(current_rules: str, chains: Sequence[str]) -> list[str]:
     return ["-D" + line.removeprefix("-A") for line in current_rules.splitlines() if _jumps_to(line, chains)]
 
 
+def _scope_builtins(scope: Scope, host_builtins: Sequence[str]) -> tuple[str, ...]:
+    """The built-in chains that a measure with this scope applies to."""
+    if scope is Scope.OFF:
+        return ()
+
+    return ("FORWARD",) if scope is Scope.FORWARD else (*host_builtins, "FORWARD")
+
+
 def _measure_chains(prefix: str, scope: Scope, host_builtins: Sequence[str]) -> list[str]:
     """Our chains that a measure with this scope adds its rules to."""
-    if scope is Scope.OFF:
-        return []
-
-    builtins = ("FORWARD",) if scope is Scope.FORWARD else (*host_builtins, "FORWARD")
-    return [chain_name(prefix, builtin) for builtin in builtins]
+    return [chain_name(prefix, builtin) for builtin in _scope_builtins(scope, host_builtins)]
 
 
 def _measure_drop(chain: str, match: str, tag: str, target: str = "DROP") -> str:
@@ -190,6 +223,66 @@ def _measure_commands(
     return commands
 
 
+def _bits(bits: int) -> str:
+    return f"{bits:#x}/{bits:#x}"
+
+
+def _flow_analysis_rules(chain: str, flow_analysis: FlowAnalysis) -> list[str]:
+    marks = flow_analysis.marks
+    verdict = marks.decided | marks.bittorrent
+    queue = FLOW_ANALYSIS_QUEUE_TARGET.format(queue=flow_analysis.queue)
+    rules = [
+        # A connection with a final verdict is not queued again.
+        (f"-m connmark --mark {_bits(marks.decided)}", FLOW_ANALYSIS_TAG, "RETURN"),
+        # Back from the daemon (NF_REPEAT) with a final verdict: keep it in the connection mark.
+        (
+            f"-m mark --mark {_bits(marks.seen | marks.decided)}",
+            FLOW_ANALYSIS_TAG,
+            f"CONNMARK --save-mark --nfmask {verdict:#x} --ctmask {verdict:#x}",
+        ),
+        # Observe mode only counts the connections found to be BitTorrent.
+        (f"-m mark --mark {_bits(marks.seen | verdict)}", FLOW_ANALYSIS_BITTORRENT_TAG, "RETURN"),
+        # Judged: on to the rules after ours.
+        (f"-m mark --mark {_bits(marks.seen)}", FLOW_ANALYSIS_TAG, "RETURN"),
+        *((match, FLOW_ANALYSIS_TAG, queue) for match in FLOW_ANALYSIS_QUEUE_MATCHES),
+    ]
+
+    return [_measure_drop(chain, match, tag, target) for match, tag, target in rules]
+
+
+def _flow_analysis_script(current_rules: str, prefix: str, flow_analysis: FlowAnalysis) -> list[str]:
+    """iptables-restore lines for the mangle table: our chains as the flow analysis needs them.
+
+    ``current_rules`` is the output of ``iptables -t mangle -S``. Empty when
+    there is nothing to install and nothing of ours to remove.
+    """
+    chains = _own_chains(prefix)
+    builtins = _scope_builtins(flow_analysis.scope, FLOW_ANALYSIS_HOST_CHAINS)
+    wanted = [chain_name(prefix, builtin) for builtin in builtins]
+    declared = current_rules.splitlines()
+    stale = [chain for chain in chains if f"-N {chain}" in declared and chain not in wanted]
+
+    if not wanted and not stale:
+        return []
+
+    lines = [f"*{FLOW_ANALYSIS_TABLE}", *(f":{chain} - [0:0]" for chain in wanted)]
+    lines += _delete_jumps(current_rules, chains)
+
+    for chain in stale:
+        lines += [f"-F {chain}", f"-X {chain}"]
+
+    for builtin, chain in zip(builtins, wanted, strict=True):
+        if builtin in LOCAL_EXEMPTIONS:
+            lines.append(f"-A {chain} {LOCAL_EXEMPTIONS[builtin]} -j RETURN")
+
+        lines += _flow_analysis_rules(chain, flow_analysis)
+
+    lines += [f"-I {builtin} 1 -j {chain}" for builtin, chain in zip(builtins, wanted, strict=True)]
+    lines.append("COMMIT")
+
+    return lines
+
+
 def build_apply_script(
     current_rules: str,
     prefix: str,
@@ -197,23 +290,24 @@ def build_apply_script(
     measures: Measures = NO_MEASURES,
     ip_version: int = IPV4.ip_version,
     tracker_names: Sequence[TrackerName] = (),
+    flow_analysis: FlowAnalysis = NO_FLOW_ANALYSIS,
+    current_mangle_rules: str = "",
 ) -> str:
     """Build iptables-restore input that replaces our chains with the given rules and measures.
 
     The script is for the firewall of ``ip_version``: ``current_rules`` is the
     output of its ``iptables -S`` or ``ip6tables -S``, and the rules are of
     that version. ``tracker_names`` are what the tracker_names measure blocks.
+    ``current_mangle_rules`` is the listing of the mangle table, where the
+    flow analysis has its chains.
     """
     chains = _own_chains(prefix)
-    lines = ["*filter"]
+    lines = [*_flow_analysis_script(current_mangle_rules, prefix, flow_analysis), "*filter"]
     # Declaring a chain creates it, or flushes it if it already exists.
     lines += [f":{chain} - [0:0]" for chain in chains]
     lines += _delete_jumps(current_rules, chains)
     # Whatever the rule file says, never drop traffic between this host and its own addresses.
-    lines += [
-        f"-A {chain_name(prefix, 'INPUT')} -m addrtype --src-type LOCAL -j RETURN",
-        f"-A {chain_name(prefix, 'OUTPUT')} -m addrtype --dst-type LOCAL -j RETURN",
-    ]
+    lines += [f"-A {chain_name(prefix, builtin)} {match} -j RETURN" for builtin, match in LOCAL_EXEMPTIONS.items()]
 
     for builtin, chain in zip(BUILTIN_CHAINS, chains, strict=True):
         lines += [_drop_command(builtin, chain, rule) for rule in rules]
@@ -226,7 +320,7 @@ def build_apply_script(
     return "\n".join(lines) + "\n"
 
 
-def build_remove_script(current_rules: str, prefix: str) -> str | None:
+def build_remove_script(current_rules: str, prefix: str, current_mangle_rules: str = "") -> str | None:
     """Build iptables-restore input that removes our chains; None if nothing is installed."""
     chains = _own_chains(prefix)
     declared = current_rules.splitlines()
@@ -236,10 +330,15 @@ def build_remove_script(current_rules: str, prefix: str) -> str | None:
     for chain in existing:
         commands += [f"-F {chain}", f"-X {chain}"]
 
-    if not commands:
+    lines = _flow_analysis_script(current_mangle_rules, prefix, NO_FLOW_ANALYSIS)
+
+    if commands:
+        lines += ["*filter", *commands, "COMMIT"]
+
+    if not lines:
         return None
 
-    return "\n".join(["*filter", *commands, "COMMIT"]) + "\n"
+    return "\n".join(lines) + "\n"
 
 
 def _dropped_packets(rules: Iterable[Sequence[str]]) -> int:
@@ -310,8 +409,8 @@ def managed_families() -> list[Family]:
     return [IPV4] if _ipv6_unavailable_reason() else [IPV4, IPV6]
 
 
-def _current_rules(family: Family) -> str:
-    return _run([family.command, "-w", "-S"])
+def _current_rules(family: Family, table: str = FILTER_TABLE) -> str:
+    return _run([family.command, "-w", "-t", table, "-S"])
 
 
 def _restore(family: Family, script: str) -> None:
@@ -323,11 +422,12 @@ def apply_rules(
     rules: Sequence[TrackerRule],
     measures: Measures = NO_MEASURES,
     tracker_names: Sequence[TrackerName] = (),
+    flow_analysis: FlowAnalysis = NO_FLOW_ANALYSIS,
 ) -> None:
     """Replace any previously applied rules and measures with the given ones.
 
     IPv4 and IPv6 are separate transactions, applied in that order. The
-    tracker names apply to both.
+    tracker names and the flow analysis apply to both.
     """
     families = managed_families()
     reason = _ipv6_unavailable_reason()
@@ -344,6 +444,8 @@ def apply_rules(
             measures,
             family.ip_version,
             tracker_names,
+            flow_analysis,
+            _current_rules(family, FLOW_ANALYSIS_TABLE),
         )
         for family in families
     ]
@@ -355,7 +457,10 @@ def apply_rules(
 def remove_rules(prefix: str) -> bool:
     """Remove our chains and jumps; return False if there was nothing to remove."""
     families = managed_families()
-    scripts = [build_remove_script(_current_rules(family), prefix) for family in families]
+    scripts = [
+        build_remove_script(_current_rules(family), prefix, _current_rules(family, FLOW_ANALYSIS_TABLE))
+        for family in families
+    ]
 
     for family, script in zip(families, scripts, strict=True):
         if script is not None:

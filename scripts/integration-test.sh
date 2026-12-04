@@ -1,8 +1,10 @@
 #!/bin/sh
 # Install the package and run the whole test suite, including
-# tests/test_integration.py, against real iptables and ip6tables (nft and
-# legacy backends) on every supported Python. Everything runs inside throwaway containers, so
-# the host firewall is never touched.
+# tests/test_integration.py and tests/test_flow_integration.py, against real
+# iptables and ip6tables (nft and legacy backends) on every supported Python.
+# Everything runs inside throwaway containers, so the host firewall is never
+# touched. The flow analysis tests route between network namespaces, which
+# needs SYS_ADMIN and forwarding inside the container.
 #
 # Usage: scripts/integration-test.sh [PYTHON_VERSION...]
 set -eu
@@ -13,7 +15,8 @@ cd "$(dirname "$0")/.."
 
 for python in "$@"; do
     echo "=== Python $python"
-    docker run --rm --cap-add NET_ADMIN --sysctl net.ipv6.conf.all.disable_ipv6=0 -v "$PWD:/src:ro" -w /src \
+    docker run --rm --cap-add NET_ADMIN --cap-add SYS_ADMIN --sysctl net.ipv6.conf.all.disable_ipv6=0 \
+        --sysctl net.ipv4.ip_forward=1 --sysctl net.ipv6.conf.all.forwarding=1 -v "$PWD:/src:ro" -w /src \
         -e TRACKER_BLOCKER_INTEGRATION=1 -e PYTHONDONTWRITEBYTECODE=1 \
         "python:$python-slim" sh -euc '
             apt-get update -qq
