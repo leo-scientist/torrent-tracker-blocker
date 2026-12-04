@@ -1,0 +1,6 @@
+GET /announce?info_hash=%5E%01%93%15Y%AEM%06%A3%D8%D1t%7F%C0%99r%BE%25%F1N&peer_id=A2-1-37-0-%3C%FEj%DD%2F6%9E%E5%5B%E4&uploaded=0&downloaded=0&left=8388608&compact=1&key=j%DD%2F6%9E%E5%5B%E4&numwant=50&no_peer_id=1&port=6883&event=started&requirecrypto=1 HTTP/1.1
+User-Agent: aria2/1.37.0
+Accept: */*
+Host: 10.77.0.2:6969
+Want-Digest: SHA-512;q=1, SHA-256;q=1, SHA;q=0.1
+

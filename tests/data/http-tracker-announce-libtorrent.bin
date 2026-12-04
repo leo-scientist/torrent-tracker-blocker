@@ -1,0 +1,6 @@
+GET /announce?info_hash=%5e%01%93%15Y%aeM%06%a3%d8%d1t%7f%c0%99r%be%25%f1N&peer_id=-qB5100-WXIVZMhAOmVC&port=6881&uploaded=0&downloaded=0&left=8388608&corrupt=0&key=DF77AF1F&event=started&numwant=200&compact=1&no_peer_id=1&supportcrypto=1&redundant=0 HTTP/1.1
+Host: 10.77.0.2:6969
+User-Agent: qBittorrent/5.1.0
+Accept-Encoding: gzip
+Connection: close
+

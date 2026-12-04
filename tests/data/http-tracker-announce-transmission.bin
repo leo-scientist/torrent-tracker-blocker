@@ -1,0 +1,6 @@
+GET /announce?info_hash=%5E%01%93%15Y%AEM%06%A3%D8%D1t%7F%C0%99r%BE%25%F1N&peer_id=-TR410B-9c4vqmkm1l1b&port=51413&uploaded=0&downloaded=0&left=0&numwant=80&key=5FD6D325&compact=1&supportcrypto=1&requirecrypto=1&event=started HTTP/1.1
+Host: 10.77.0.2:6969
+User-Agent: Transmission/4.1.0-beta.2
+Accept: */*
+Accept-Encoding: deflate, gzip, br, zstd
+
