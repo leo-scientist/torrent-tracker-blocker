@@ -2,6 +2,7 @@
 
 import argparse
 import logging
+import time
 from collections.abc import Callable, Sequence
 from dataclasses import replace
 from pathlib import Path
@@ -12,11 +13,14 @@ from torrent_tracker_blocker.firewall import (
     BUILTIN_CHAINS,
     ChainStatus,
     FirewallError,
+    FlowAnalysisStatus,
     chain_statuses,
+    flow_analysis_statuses,
     managed_families,
     remove_rules,
 )
 from torrent_tracker_blocker.flow import daemon
+from torrent_tracker_blocker.flow.settings import Mode
 from torrent_tracker_blocker.measures import (
     ConfigError,
     Scope,
@@ -113,6 +117,7 @@ def _measure_drops(status: ChainStatus) -> str:
         (status.connection_limit_drops, "by the connection limit"),
         (status.utp_drops, "by uTP"),
         (status.tracker_name_drops, "by tracker names"),
+        (status.flow_analysis_drops, "by flow analysis"),
     )
     return "".join(f", {dropped} more {label}" for dropped, label in measures if dropped is not None)
 
@@ -132,8 +137,48 @@ def _status(args: argparse.Namespace) -> int:
 
     expected_chains = len(BUILTIN_CHAINS) * len(managed_families())
     is_complete = len(statuses) == expected_chains and all(s.is_active for s in statuses)
+    flow_analysis = flow_analysis_statuses(args.chain)
+    # The queue rules let everything through while no daemon runs, so a stopped daemon fails the status too.
+    is_inspected = _print_flow_analysis(flow_analysis, statuses) if flow_analysis else True
 
-    return 0 if is_complete else 1
+    return 0 if is_complete and is_inspected else 1
+
+
+def _print_flow_analysis(flow_analysis: Sequence[FlowAnalysisStatus], statuses: Sequence[ChainStatus]) -> bool:
+    """Print what the flow analysis rules and the daemon counted; return whether the daemon runs."""
+    for queue in flow_analysis:
+        is_dropping = any(s.flow_analysis_drops is not None for s in statuses if s.ip_version == queue.ip_version)
+        print(
+            f"IPv{queue.ip_version} flow analysis in {Mode.DROP if is_dropping else Mode.OBSERVE} mode: "
+            f"{queue.queued_packets} packets queued, {queue.bittorrent_connections} connections taken for BitTorrent"
+        )
+
+    is_running, state = _daemon_state(daemon.STATS_FILE, time.time())
+    print(f"Flow analysis daemon: {state}")
+
+    return is_running
+
+
+def _daemon_state(path: Path, now: float) -> tuple[bool, str]:
+    """Whether the daemon runs, judged by the age of its stats file, and what the file says."""
+    try:
+        age = now - path.stat().st_mtime
+        stats = daemon.read_stats(path)
+    except FileNotFoundError:
+        return False, f"not running: no {path}"
+    except (OSError, ValueError) as error:
+        return False, f"unknown: cannot read {path}: {error}"
+
+    is_running = age <= daemon.STATS_STALE_AFTER
+    state = "running" if is_running else f"not running: {path} was last written {age:.0f} seconds ago"
+    counters = (
+        f"{stats.packets} packets judged, {stats.flows_bittorrent} connections taken for BitTorrent "
+        f"({stats.bittorrent_by_plaintext} by plaintext, {stats.bittorrent_by_handshake} by handshake, "
+        f"{stats.bittorrent_by_peer_behavior} by peer behavior), {stats.clients_flagged_now} clients flagged now, "
+        f"{stats.errors} errors, {stats.overflows} socket overflows"
+    )
+
+    return is_running, f"{state}; {counters}"
 
 
 def _add_refresh_arguments(parser: argparse.ArgumentParser, default_output: Path) -> None:

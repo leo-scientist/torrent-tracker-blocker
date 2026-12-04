@@ -1,12 +1,19 @@
 """The firewall rules of the flow analysis, in the mangle table."""
 
+import shutil
 import subprocess
 from pathlib import Path
 
 import pytest
 
 from torrent_tracker_blocker import firewall
-from torrent_tracker_blocker.firewall import build_apply_script, build_remove_script, parse_status
+from torrent_tracker_blocker.firewall import (
+    FlowAnalysisStatus,
+    build_apply_script,
+    build_remove_script,
+    parse_flow_analysis_status,
+    parse_status,
+)
 from torrent_tracker_blocker.flow.settings import NO_FLOW_ANALYSIS, FlowAnalysis, Mode
 from torrent_tracker_blocker.measures import Measures, Scope
 from torrent_tracker_blocker.names import TrackerName
@@ -174,6 +181,87 @@ def test_the_drops_of_the_flow_analysis_are_no_tracker_rules_for_status() -> Non
     [_, _, forward] = parse_status(listing, "vpn", 4)
 
     assert (forward.rules, forward.dropped_packets) == (1, 5)
+
+
+def counted(script_lines: str, chain: str, packets: int) -> str:
+    """The rules of one chain as ``iptables -v -S`` lists them, each with the given packet count."""
+    return "".join(
+        line.replace(" -j ", f" -c {packets} {packets * 60} -j ", 1) + "\n"
+        for line in script_lines.splitlines()
+        if line.startswith(f"-A {chain} ")
+    )
+
+
+@pytest.mark.parametrize("flow_analysis", [FORWARD_DROP, ALL_DROP])
+def test_status_counts_what_the_drops_of_the_flow_analysis_cut_off(flow_analysis: FlowAnalysis) -> None:
+    script = build_apply_script(CLEAN, "vpn", RULES, EVERY_MEASURE, flow_analysis=flow_analysis)
+    filter_rules = script.split("*filter\n")[1]
+    listing = CLEAN + "-N vpn-input\n-N vpn-output\n-N vpn-forward\n" + counted(filter_rules, "vpn-forward", 4)
+
+    [_, _, forward] = parse_status(listing, "vpn", 4)
+
+    # Both drop rules, the one that rejects TCP and the one that drops the rest.
+    assert forward.flow_analysis_drops == 8
+    assert (forward.signature_drops, forward.tracker_name_drops) == (4 * 5, None)
+
+
+def test_status_has_no_flow_analysis_drops_in_observe_mode() -> None:
+    script = build_apply_script(CLEAN, "vpn", RULES, flow_analysis=FORWARD)
+    filter_rules = script.split("*filter\n")[1]
+    listing = CLEAN + "-N vpn-input\n-N vpn-output\n-N vpn-forward\n" + counted(filter_rules, "vpn-forward", 4)
+
+    assert [status.flow_analysis_drops for status in parse_status(listing, "vpn", 4)] == [None, None, None]
+
+
+@pytest.mark.parametrize("flow_analysis", [FORWARD, ALL])
+def test_flow_analysis_status_counts_the_queued_packets_and_the_detections(flow_analysis: FlowAnalysis) -> None:
+    chains = ["vpn-forward"] if flow_analysis.scope is Scope.FORWARD else ["vpn-input", "vpn-output", "vpn-forward"]
+    script = build_apply_script(CLEAN, "vpn", RULES, flow_analysis=flow_analysis, current_mangle_rules=CLEAN_MANGLE)
+    mangle_rules = script.split("*filter\n")[0]
+    listing = CLEAN_MANGLE + "".join(f"-N {chain}\n" for chain in chains)
+    listing += "".join(counted(mangle_rules, chain, 3) for chain in chains)
+
+    # Every chain has two queue rules and one that counts the detections.
+    assert parse_flow_analysis_status(listing, "vpn", 6) == FlowAnalysisStatus(6, 6 * len(chains), 3 * len(chains))
+
+
+def test_flow_analysis_status_ignores_the_chains_of_others() -> None:
+    script = build_apply_script(CLEAN, "vpn", RULES, flow_analysis=FORWARD, current_mangle_rules=CLEAN_MANGLE)
+    listing = CLEAN_MANGLE + "-N vpn-forward\n-N other-forward\n"
+    listing += counted(script.split("*filter\n")[0], "vpn-forward", 1)
+    listing += counted(script.split("*filter\n")[0].replace("vpn-forward", "other-forward"), "other-forward", 9)
+
+    assert parse_flow_analysis_status(listing, "vpn", 4) == FlowAnalysisStatus(4, 2, 1)
+
+
+def test_flow_analysis_status_without_flow_analysis() -> None:
+    assert parse_flow_analysis_status(CLEAN_MANGLE, "vpn", 4) is None
+    # A chain of ours with no queue rule in it, such as one left behind by a failed update.
+    assert parse_flow_analysis_status(CLEAN_MANGLE + "-N vpn-forward\n", "vpn", 4) is None
+
+
+def test_flow_analysis_statuses_read_the_mangle_table_of_each_ip_version(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    script = build_apply_script(CLEAN, "vpn", RULES, flow_analysis=FORWARD, current_mangle_rules=CLEAN_MANGLE)
+    listing = CLEAN_MANGLE + "-N vpn-forward\n" + counted(script.split("*filter\n")[0], "vpn-forward", 2)
+    commands: list[list[str]] = []
+
+    def run(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        commands.append(command)
+        return subprocess.CompletedProcess(command, 0, stdout=listing if command[0] == "iptables" else CLEAN_MANGLE)
+
+    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(shutil, "which", lambda command: f"/usr/sbin/{command}")
+    ipv6_stack = tmp_path / "if_inet6"
+    ipv6_stack.touch()
+    monkeypatch.setattr(firewall, "IPV6_STACK", ipv6_stack)
+
+    assert firewall.flow_analysis_statuses("vpn") == [FlowAnalysisStatus(4, 4, 2)]
+    assert commands == [
+        ["iptables", "-w", "-t", "mangle", "-v", "-S"],
+        ["ip6tables", "-w", "-t", "mangle", "-v", "-S"],
+    ]
 
 
 def test_apply_script_leaves_the_mangle_table_alone_while_flow_analysis_is_off() -> None:

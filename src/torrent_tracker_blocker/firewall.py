@@ -152,6 +152,18 @@ class ChainStatus:
     connection_limit_drops: int | None = None
     utp_drops: int | None = None
     tracker_name_drops: int | None = None
+    flow_analysis_drops: int | None = None
+
+
+@dataclass(frozen=True)
+class FlowAnalysisStatus:
+    """The flow analysis rules of one IP version, as reported by iptables."""
+
+    ip_version: int
+    # Packets that the queue rules sent to the daemon, or let through while none was listening.
+    queued_packets: int
+    # Connections that the daemon took for BitTorrent.
+    bittorrent_connections: int
 
 
 def chain_name(prefix: str, builtin: str) -> str:
@@ -388,6 +400,8 @@ def parse_status(verbose_rules: str, prefix: str, ip_version: int) -> list[Chain
         utp = [tokens for tokens in drops if _tag(tokens) == UTP_TAG]
         # Rejected, not dropped.
         tracker_names = [tokens for tokens in own if _tag(tokens) == TRACKER_NAMES_TAG]
+        # Rejected (TCP) or dropped.
+        flow_analysis = [tokens for tokens in own if _tag(tokens) == FLOW_ANALYSIS_TAG]
         trackers = [tokens for tokens in drops if _tag(tokens) is None]
         statuses.append(
             ChainStatus(
@@ -400,10 +414,33 @@ def parse_status(verbose_rules: str, prefix: str, ip_version: int) -> list[Chain
                 connection_limit_drops=_dropped_packets(limits) if limits else None,
                 utp_drops=_dropped_packets(utp) if utp else None,
                 tracker_name_drops=_dropped_packets(tracker_names) if tracker_names else None,
+                flow_analysis_drops=_dropped_packets(flow_analysis) if flow_analysis else None,
             )
         )
 
     return statuses
+
+
+def _target(tokens: Sequence[str]) -> str | None:
+    return tokens[tokens.index("-j") + 1] if "-j" in tokens[:-1] else None
+
+
+def parse_flow_analysis_status(verbose_mangle_rules: str, prefix: str, ip_version: int) -> FlowAnalysisStatus | None:
+    """Describe the flow analysis from the output of ``iptables -t mangle -v -S``; None if it is not installed."""
+    chains = _own_chains(prefix)
+    own = [
+        tokens
+        for tokens in map(shlex.split, verbose_mangle_rules.splitlines())
+        if len(tokens) > 1 and tokens[0] == "-A" and tokens[1] in chains
+    ]
+    queues = [tokens for tokens in own if _target(tokens) == "NFQUEUE"]
+
+    if not queues:
+        return None
+
+    detections = [tokens for tokens in own if _tag(tokens) == FLOW_ANALYSIS_BITTORRENT_TAG]
+
+    return FlowAnalysisStatus(ip_version, _dropped_packets(queues), _dropped_packets(detections))
 
 
 def _run(command: list[str], stdin: str | None = None) -> str:
@@ -497,4 +534,18 @@ def chain_statuses(prefix: str) -> list[ChainStatus]:
         status
         for family in managed_families()
         for status in parse_status(_run([family.command, "-w", "-v", "-S"]), prefix, family.ip_version)
+    ]
+
+
+def flow_analysis_statuses(prefix: str) -> list[FlowAnalysisStatus]:
+    """Status of the flow analysis of each IP version that has it installed."""
+    listings = [
+        (family.ip_version, _run([family.command, "-w", "-t", FLOW_ANALYSIS_TABLE, "-v", "-S"]))
+        for family in managed_families()
+    ]
+
+    return [
+        status
+        for ip_version, listing in listings
+        if (status := parse_flow_analysis_status(listing, prefix, ip_version)) is not None
     ]

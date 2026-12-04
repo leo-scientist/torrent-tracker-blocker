@@ -21,7 +21,13 @@ from pathlib import Path
 
 import pytest
 
-from torrent_tracker_blocker.firewall import apply_rules, remove_rules
+from torrent_tracker_blocker.firewall import (
+    FlowAnalysisStatus,
+    apply_rules,
+    chain_statuses,
+    flow_analysis_statuses,
+    remove_rules,
+)
 from torrent_tracker_blocker.flow.daemon import STATS_FILE
 from torrent_tracker_blocker.flow.settings import FlowAnalysis, Mode
 from torrent_tracker_blocker.measures import Scope
@@ -298,6 +304,8 @@ def test_observe_mode_finds_an_encrypted_handshake_and_drops_nothing(
     assert found["decided"] >= 1
     assert found["queued"] == stats["packets"]
     assert dropped(ip_version) == 0
+    # What status shows.
+    assert FlowAnalysisStatus(ip_version, found["queued"], 1) in flow_analysis_statuses(PREFIX)
 
 
 @pytest.mark.parametrize("ip_version", IP_VERSIONS)
@@ -354,6 +362,12 @@ def test_drop_mode_cuts_an_encrypted_handshake_off_at_the_packet_that_decides(
     assert (stats["flows_bittorrent"], stats["bittorrent_by_handshake"], stats["errors"]) == (1, 1, 0)
     assert counters(ip_version)["bittorrent"] == 1
     assert dropped(ip_version) >= 1
+    [forward] = [
+        status
+        for status in chain_statuses(PREFIX)
+        if (status.ip_version, status.name) == (ip_version, f"{PREFIX}-forward")
+    ]
+    assert forward.flow_analysis_drops == dropped(ip_version)
 
 
 @pytest.mark.parametrize("flow_analysis", [DROP])

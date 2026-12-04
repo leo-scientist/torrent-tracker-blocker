@@ -16,7 +16,7 @@ import signal
 import threading
 import time
 from contextlib import closing
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, fields
 from pathlib import Path
 from typing import TextIO
 
@@ -43,6 +43,9 @@ logger = logging.getLogger(__name__)
 STATS_FILE = Path("/run/torrent-tracker-blocker/flow-stats.json")
 # Seconds between two writes of the stats file.
 STATS_INTERVAL = 5.0
+# A stats file older than this was left by a daemon that no longer runs: a running one writes it every
+# STATS_INTERVAL, give or take a receive timeout, and three intervals leave room for a slow write.
+STATS_STALE_AFTER = 3 * STATS_INTERVAL
 # Seconds a receive waits, so that a stop request is noticed soon even when no packet comes.
 RECEIVE_TIMEOUT = 1.0
 # How much of each packet the kernel copies: the largest IPv4 and TCP headers (60 bytes each, with
@@ -238,6 +241,27 @@ def write_stats(path: Path, stats: Stats) -> None:
 
     path.parent.mkdir(parents=True, exist_ok=True)
     replace_file(path, write)
+
+
+def read_stats(path: Path) -> Stats:
+    """The counters of a stats file; raises ValueError if it is not one the daemon writes."""
+    document: object = json.loads(path.read_text())
+
+    if not isinstance(document, dict):
+        raise ValueError("not a JSON object")
+
+    counters: dict[str, int] = {}
+
+    for field in fields(Stats):
+        value: object = document.get(field.name)
+
+        # bool is an int in Python, but true is no counter.
+        if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+            raise ValueError(f"{field.name} is not a counter: {value!r}")
+
+        counters[field.name] = value
+
+    return Stats(**counters)
 
 
 def _mark_bits(flow_analysis: FlowAnalysis, verdict: Verdict) -> int:

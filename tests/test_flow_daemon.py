@@ -3,6 +3,7 @@ import json
 import logging
 import signal
 import threading
+from dataclasses import asdict
 from pathlib import Path
 
 import pytest
@@ -225,3 +226,38 @@ def test_run_binds_judges_and_unbinds_on_sigterm(monkeypatch: pytest.MonkeyPatch
     assert sock.is_closed
     assert read_stats(tmp_path)["packets"] == 1
     assert signal.getsignal(signal.SIGTERM) is handler
+
+
+def test_read_stats_gives_back_what_write_stats_wrote(tmp_path: Path) -> None:
+    stats = Stats(packets=10, flows_bittorrent=2, bittorrent_by_handshake=1, bittorrent_by_peer_behavior=1)
+    daemon.write_stats(tmp_path / "stats.json", stats)
+
+    assert daemon.read_stats(tmp_path / "stats.json") == stats
+
+
+def test_read_stats_ignores_counters_it_does_not_know(tmp_path: Path) -> None:
+    (tmp_path / "stats.json").write_text(json.dumps({**asdict(Stats(packets=3)), "from_a_newer_version": 1}))
+
+    assert daemon.read_stats(tmp_path / "stats.json") == Stats(packets=3)
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        "",
+        "{",
+        "[]",
+        "null",
+        "\xff",
+        json.dumps({**asdict(Stats()), "errors": -1}),
+        json.dumps({**asdict(Stats()), "errors": True}),
+        json.dumps({**asdict(Stats()), "errors": 1.5}),
+        json.dumps({**asdict(Stats()), "errors": "1"}),
+        json.dumps({key: value for key, value in asdict(Stats()).items() if key != "overflows"}),
+    ],
+)
+def test_read_stats_refuses_a_file_the_daemon_did_not_write(tmp_path: Path, content: str) -> None:
+    (tmp_path / "stats.json").write_text(content, encoding="latin-1")
+
+    with pytest.raises(ValueError):
+        daemon.read_stats(tmp_path / "stats.json")

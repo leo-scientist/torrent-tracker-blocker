@@ -403,10 +403,11 @@ def chains(ip_version: int, dropped: int = 0, forward_is_active: bool = True) ->
 
 @pytest.fixture
 def firewall_state(monkeypatch: pytest.MonkeyPatch) -> dict[str, list[ChainStatus] | list[Family]]:
-    """What `status` sees: the installed chains and the IP versions this host manages."""
+    """What `status` sees: the installed chains, the IP versions this host manages and no flow analysis."""
     state: dict[str, list[ChainStatus] | list[Family]] = {"chains": [], "families": [IPV4, IPV6]}
     monkeypatch.setattr(cli, "chain_statuses", lambda chain: state["chains"])
     monkeypatch.setattr(cli, "managed_families", lambda: state["families"])
+    monkeypatch.setattr(cli, "flow_analysis_statuses", lambda chain: [])
     return state
 
 

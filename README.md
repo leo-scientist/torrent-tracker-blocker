@@ -53,6 +53,13 @@ Read these before relying on the tool:
   encrypted BitTorrent connections over TCP stay invisible to them. The
   [flow analysis](#flow-analysis) recognises most of those, and can drop
   them. All of this makes torrenting harder, not impossible.
+- **The measures guess, and can guess wrong.** Everything beyond the
+  tracker lists recognises BitTorrent by what its packets look like, and
+  can hit other programs whose packets look alike: see
+  [Risks](#risks) and roll them out [step by step](#recommended-rollout).
+- **The flow analysis fails open.** While its daemon is not running or
+  falls behind, connections go through uninspected. `status` reports a
+  daemon that is not running.
 - **Shared addresses are blocked too.** About one in seven of the listed
   trackers sits behind a content delivery network such as Cloudflare, on an
   address that a huge number of unrelated sites share. Blocking it cuts those
@@ -66,18 +73,21 @@ Read these before relying on the tool:
 
 - Python 3.11 - 3.14 (no third-party packages)
 - Linux with `iptables` and `iptables-restore` 1.6.2+ and root privileges for
-  everything except `parse`. Both the nft and the legacy backend work.
+  everything except `parse`. Both the nft and the legacy backend work. The
+  tracker rules need the `addrtype` match; `apply` and `status` also read
+  the `mangle` table, even while the flow analysis is off.
 - `ip6tables` for IPv6. If it is not installed, or the kernel has no IPv6
   support, only IPv4 trackers are blocked and `update` says so in a warning.
 - For the [additional measures](#additional-measures), the `string`,
   `length`, `connlimit`, `conntrack`, `connbytes` and `comment` matches and
-  the `REJECT` target of iptables, which stock distribution kernels provide.
-  If one is missing, `update` fails and changes nothing.
-- For the [flow analysis](#flow-analysis), the `mangle` table, the
-  `NFQUEUE` and `CONNMARK` targets, the `connbytes`, `connmark`, `mark`,
-  `addrtype` and `comment` matches, and the kernel's NFQUEUE support
-  (`nfnetlink_queue`), from Linux 3.8 on. Stock distribution kernels have
-  them all.
+  the `REJECT` target of iptables.
+- For the [flow analysis](#flow-analysis), the `NFQUEUE` and `CONNMARK`
+  targets, the `connbytes`, `connmark`, `mark` and `comment` matches,
+  `REJECT` in drop mode, and the kernel's NFQUEUE support
+  (`nfnetlink_queue`), from Linux 3.8 on.
+
+Stock distribution kernels have them all. If one is missing, `update` fails
+and changes nothing.
 
 On distributions that use nftables, `iptables` is the `iptables-nft` front
 end: the rules are stored in nftables (`table ip filter` and
@@ -94,11 +104,11 @@ Without `sudo` rights for a system-wide installation, `uv tool install .` or
 | Command | What it does |
 |---|---|
 | `update` | Downloads the lists, writes the rule file and loads it into iptables. |
-| `status` | Shows the installed rules and how many packets they dropped. |
+| `status` | Shows the installed rules, how many packets they dropped and whether the flow analysis daemon runs. |
 | `remove` | Deletes the chains and the jumps to them. |
 | `parse` | Only downloads the lists and writes the rule file. Needs neither root nor iptables. |
 | `apply` | Only loads an existing rule file into iptables. |
-| `analyze` | Runs the [flow analysis](#flow-analysis) daemon in the foreground. |
+| `analyze` | Runs the [flow analysis](#flow-analysis) daemon in the foreground. Takes `--config FILE` like `update`. |
 
 Every command accepts `-q`/`--quiet` to print errors only, and all but `parse`
 and `analyze` accept `-c`/`--chain CHAIN` to use chains other than
@@ -163,15 +173,33 @@ IPv6 tracker-blocker-output: 32 rules, 0 packets dropped
 IPv6 tracker-blocker-forward: 32 rules, 57 packets dropped
 ```
 
-The exit code is 0 only if all chains are installed and receive traffic: three
-for IPv4 and, where IPv6 is available, three for IPv6.
-
 A chain with [additional measures](#additional-measures) also shows what each
 of them dropped:
 
 ```
 IPv4 tracker-blocker-forward: 80 rules, 340 packets dropped, 1200 more by signatures, 15 more by the connection limit, 30 more by uTP, 4 more by tracker names
 ```
+
+With the [flow analysis](#flow-analysis), a line per IP version shows its
+mode, how many packets its rules queued and how many connections the daemon
+took for BitTorrent, and a last line what the daemon itself counted since it
+started, from its [stats file](#privacy). In drop mode the chains show what
+the flow analysis dropped as well:
+
+```
+IPv4 tracker-blocker-forward: 80 rules, 340 packets dropped, 1200 more by signatures, 52 more by flow analysis
+IPv4 flow analysis in drop mode: 9120 packets queued, 41 connections taken for BitTorrent
+IPv6 flow analysis in drop mode: 1404 packets queued, 3 connections taken for BitTorrent
+Flow analysis daemon: running; 10524 packets judged, 44 connections taken for BitTorrent (12 by plaintext, 24 by handshake, 8 by peer behavior), 1 clients flagged now, 0 errors, 0 socket overflows
+```
+
+The exit code is 0 only if all chains are installed and receive traffic: three
+for IPv4 and, where IPv6 is available, three for IPv6. Once the flow analysis
+rules are installed, its daemon has to run as well, because the rules let
+every connection through uninspected while it does not. The daemon writes
+its stats file every 5 seconds; a file that is missing, older than 15
+seconds or unreadable makes `status` report the daemon as not running (or
+unknown) and fail.
 
 ### parse and apply
 
@@ -239,6 +267,7 @@ scope = "forward"
 
 [flow_analysis]
 scope = "forward"
+mode = "observe"
 encrypted_handshakes = true
 ```
 
@@ -326,13 +355,14 @@ by its name, without cutting off the other sites on its address.
 
 ## Additional measures
 
-Blocking the listed trackers never touches other traffic. The measures below
-also catch what the lists miss, but each of them can hit legitimate traffic
-too, so they are off until you enable them.
+Blocking the listed trackers only touches their addresses and ports. The
+measures below also catch what the lists miss, but each of them can hit
+legitimate traffic too, so they are off until you enable them: see
+[Risks](#risks).
 
 | Measure | What it drops | What it costs |
 |---|---|---|
-| `signatures` | Unencrypted BitTorrent packets, wherever they go: peer handshakes (TCP and uTP), DHT queries and responses, connection requests to UDP trackers and announces to HTTP trackers. | The start of every packet is searched, which takes CPU time on a busy gateway. Another program's packet that happens to begin with the same bytes is dropped as well. Encrypted peer connections and HTTPS trackers are not seen. |
+| `signatures` | Unencrypted BitTorrent packets, wherever they go: peer handshakes (TCP and uTP), DHT queries and responses, connection requests to UDP trackers and announces to HTTP trackers. | The start of every packet is searched, which takes CPU time on a busy gateway. Another program's packet that happens to begin with the same bytes is dropped as well. Encrypted peer connections and HTTPS trackers are not seen: `tracker_names` and the [flow analysis](#flow-analysis) cover those. |
 | `connection_limit` | New connections of an address that already has more than `max_connections` open, counting every protocol together. | It slows torrents down instead of blocking them, and it slows down everything else that opens many connections at once: several devices behind one address, download managers, crawlers. |
 | `utp` | Requests to open a uTP connection, the UDP transport that clients prefer between peers. Encrypted connections are caught too: the encryption starts inside the connection, after the request. | Another program's UDP packet that carries exactly 20 bytes starting with `41 00` is dropped as well. Clients do not give up: libtorrent, for one, falls back to TCP with encryption once uTP fails, so this pushes torrents onto TCP rather than stopping them. The `signatures` see the TCP connections that follow only when they are unencrypted; the [flow analysis](#flow-analysis) recognises the encrypted ones, and drops them in drop mode. |
 | `tracker_names` | Connections to HTTPS trackers, recognised by the host name that the client sends in clear when it opens the connection (TLS SNI), on the port of the tracker's URL. They are reset rather than dropped, so that the client gives up at once. The names come from the [names file](#names-file-format), whatever addresses they resolve to. | Everything else on the tracker's host name and port is cut off as well, such as a website on `https://tracker.example.org/`. The first five packets the client sends in every connection to one of these ports, usually 443, are searched once per name, which takes CPU time on a busy gateway. Connections that do not show the name are not seen: those with Encrypted Client Hello (ECH), and HTTP/3, whose first message travels encrypted over QUIC. Nor is a name that is split between two TCP segments, which happens in about 3% of Chromium's connections. |
@@ -426,33 +456,12 @@ The encrypted connections in the [captures](tests/data/README.md), between
 libtorrent (qBittorrent), Transmission and aria2 in both directions, are
 all recognised after their third payload.
 
-### Risks
+### What it misses
 
-What each heuristic takes for BitTorrent besides BitTorrent:
-
-| Heuristic | Risk | Also taken for BitTorrent |
-|---|---|---|
-| Known protocols and unencrypted BitTorrent, always on | None known | Another program's packet that begins with the bytes of a BitTorrent message. |
-| `encrypted_handshakes` | Medium | Protocols that look random from their first byte and happen to fit the sizes: Shadowsocks, obfs4, VMess and some games and VPNs. The first packet of a Shadowsocks connection always fits; whether the connection is taken for BitTorrent depends on the answer: a server that answers with 96 to 608 bytes, to which the client sends at least 56 more, looks exactly like the handshake. |
-| `peer_behavior` | High | Everything else that talks to many addresses on high ports over its own protocol: WebRTC calls and conferences (media that goes peer to peer), peer-to-peer games, Steam Remote Play, VoIP, and other peer-to-peer programs. Several users behind one address, such as a NAT in front of the host, count as one client, and add up. Once a client is flagged, all of its connections of that kind fail for 10 minutes, not just its BitTorrent. |
-
-In observe mode a false positive only makes the counts too high. In drop
-mode it cuts the connection off, and for a flagged client every new one
-like it. Roll out in steps:
-
-1. Turn on the heuristic you want in observe mode.
-2. Read the counters for a few days, with your usual traffic:
-   `bittorrent_by_handshake` and `bittorrent_by_peer_behavior` say what each
-   heuristic would have dropped, `clients_flagged` how often a client was
-   flagged. Counts where nobody runs BitTorrent are false positives;
-   `log_flows = true` shows which connections they are, for as long as you
-   need it. For `peer_behavior`, raise `peer_threshold` until they are gone.
-3. Switch to `mode = "drop"`.
-
-What it misses: connections whose handshake falls outside the first 12
-packets (heavy retransmission), connections that were open before the rules
-were installed, IPv6 packets with extension headers, and everything while
-the daemon is not running. One handshake in a few thousand fails the
+Connections whose handshake falls outside the first 12 packets (heavy
+retransmission), connections that were open before the rules were
+installed, IPv6 packets with extension headers, and everything while the
+daemon is not running. One handshake in a few thousand fails the
 randomness test and is taken for clean. `peer_behavior` misses a client
 that stays at or below `peer_threshold`, and the first connections of every
 client, until it crosses it. It forgets a client 10 minutes after its last
@@ -484,10 +493,26 @@ no daemon runs or its queue is full; SYN and SYN-ACK, which MSS clamping
 needs, are never queued.
 
 What it costs: each queued packet takes a round trip through the daemon, in
-user space. Clean connections are usually decided on their first payload,
-so most connections send it 2 to 4 packets. The analysis itself handles
-about 300,000 packets per second on one core of a laptop; the kernel round
-trip costs more than that.
+user space, on one core. Clean connections are usually decided on their
+first payload, so most connections send it 2 to 4 packets, an encrypted
+handshake 6 to 8 and an unknown UDP exchange up to 12; after that a
+connection skips the daemon, however much it sends. The load grows with the
+number of new connections per second, not with the bandwidth. Measured on
+an Apple M3 Pro laptop, in a Linux virtual machine (OrbStack), with Python
+3.14:
+
+- The daemon keeps up with about 80,000 queued packets per second, or
+  65,000 with `peer_behavior` when every connection is counted: at 2 to 4
+  packets per connection, about 15,000 to 40,000 new connections per
+  second.
+- While it keeps up, it adds about 35 to 50 µs to each queued packet.
+- The analysis alone, without the kernel round trip, handles about
+  280,000 to 300,000 packets per second.
+
+Beyond that the queue fills up and the kernel lets the rest through
+unjudged: at 160,000 new connections per second, about half of them went
+through uninspected. A server CPU or another Python version gives other
+numbers; take these as an order of magnitude.
 
 ### Privacy
 
@@ -514,13 +539,18 @@ client. It writes only counters, every 5 seconds and when it stops, to
 
 `flows_undecided` counts the connections that sent payload but stopped
 before a verdict, `errors` the packets that went through unjudged, and
-`overflows` the times the kernel had to let packets through because the
-daemon fell behind. The `bittorrent_by_` counters split `flows_bittorrent`
-by what gave the connection away; `clients_flagged` counts how often
-`peer_behavior` flagged a client, `clients_flagged_now` the clients flagged
-at the last write. With `log_flows = true`, the daemon also logs every
-connection it decides on, with both addresses and ports and what gave it
-away, and every client it flags, with its address, to the journal.
+`overflows` the times the daemon's socket overflowed, so that the kernel let
+packets through unjudged. The packets that the kernel lets through because
+the queue itself is full are counted nowhere: in the measurement above the
+daemon fell behind without a single overflow. While the daemon has been
+running since the rules were installed, the queued packets that `status`
+shows minus the judged ones are what went through unjudged. The
+`bittorrent_by_` counters split `flows_bittorrent` by what gave the
+connection away; `clients_flagged` counts how often `peer_behavior` flagged
+a client, `clients_flagged_now` the clients flagged at the last write. With
+`log_flows = true`, the daemon also logs every connection it decides on,
+with both addresses and ports and what gave it away, and every client it
+flags, with its address, to the journal.
 
 ### Setting it up
 
@@ -540,15 +570,15 @@ away, and every client it flags, with its address, to the journal.
    terminal. It runs as an unprivileged user with only `CAP_NET_ADMIN`, so
    the configuration file has to be readable by everyone, which is the
    default. It exits at once, successfully, while the flow analysis is off.
-4. Read the counters in the stats file. The rule tagged
-   `tracker-blocker:flow_analysis:bittorrent` counts the connections taken
-   for BitTorrent too:
-   `sudo iptables -t mangle -v -S tracker-blocker-forward`.
-5. Once the counters show no false positives (see [Risks](#risks)), set
-   `mode = "drop"`, run `update` again and restart the daemon. The `filter`
-   rules tagged
-   `tracker-blocker:flow_analysis` count what they drop:
-   `sudo iptables -v -S tracker-blocker-forward`.
+4. Read the counters with `sudo tracker-blocker status` (see
+   [status](#status)). It takes them from the stats file and from the
+   rules: the one tagged `tracker-blocker:flow_analysis:bittorrent` in the
+   `mangle` chains counts the connections taken for BitTorrent.
+5. Once the counters show no false positives (see
+   [Recommended rollout](#recommended-rollout)), set `mode = "drop"`, run
+   `update` again and restart the daemon. The `filter` rules tagged
+   `tracker-blocker:flow_analysis` drop those connections, and `status`
+   shows how many packets they dropped.
 
 `scope` works as for the measures: `forward` inspects only what the host
 forwards, `all` the host's own connections as well. Traffic between the host
@@ -566,6 +596,51 @@ The rules and the daemon have to agree on two settings:
   connection. Other programs use marks too, such as kube-proxy, Calico,
   Tailscale and wg-quick: pick bits that none of them uses on the host.
 
+## Risks
+
+The tracker lists, each measure and each heuristic of the flow analysis can
+hit other traffic than BitTorrent. Everything but the tracker lists is off
+until you enable it:
+
+| Measure or heuristic | Default | Risk | What else it hits |
+|---|---|---|---|
+| The tracker lists | On | Low | Unrelated sites on the address and port of a listed tracker, mostly behind content delivery networks: see [Whitelist](#whitelist). |
+| `signatures` | Off | Low | Another program's packet that carries the bytes of a BitTorrent message near its start. For the DHT responses, none known. |
+| `connection_limit` | Off | Medium | Everything that opens many connections from one address: several devices behind one address, download managers, crawlers. It slows them down rather than cutting them off. |
+| `utp` | Off | Low | Another program's UDP packet of exactly 20 bytes that starts with `41 00`. |
+| `tracker_names` | Off | Low | Everything else on a tracker's host name and port, such as a website on the tracker's host, and any HTTPS site that a hostile list names: see [Safety](#safety). |
+| Flow analysis: known protocols and unencrypted BitTorrent | Off with the flow analysis; on whenever it is | None known | Another program's packet that begins with the bytes of a BitTorrent message. |
+| `encrypted_handshakes` | Off | Medium | Protocols that look random from their first byte and happen to fit the sizes: Shadowsocks, obfs4, VMess and some games and VPNs. The first packet of a Shadowsocks connection always fits; whether the connection is taken for BitTorrent depends on the answer: a server that answers with 96 to 608 bytes, to which the client sends at least 56 more, looks exactly like the handshake. |
+| `peer_behavior` | Off | High | Everything else that talks to many addresses on high ports over its own protocol: WebRTC calls and conferences (media that goes peer to peer), peer-to-peer games, Steam Remote Play, VoIP, and other peer-to-peer programs. Several users behind one address, such as a NAT in front of the host, count as one client, and add up. Once a client is flagged, all of its connections of that kind fail for 10 minutes, not just its BitTorrent. |
+
+In observe mode a false positive of the flow analysis only makes the counts
+too high. In drop mode it cuts the connection off, and for a flagged client
+every new one like it.
+
+### Recommended rollout
+
+Enable one step at a time, and let each run for a while with your usual
+traffic before the next:
+
+1. The tracker lists alone, with the content delivery networks you care
+   about and the servers the host depends on on the [whitelist](#whitelist).
+2. `signatures`, `utp` and `tracker_names`, the measures with the lowest
+   risk. `status` shows what each of them drops. Add `connection_limit`
+   only if you need it, with a generous `max_connections`.
+3. The flow analysis with `encrypted_handshakes`, in observe mode, with its
+   daemon running.
+4. Read `status` for a few days: `by handshake` is what the heuristic would
+   have dropped. Counts where nobody runs BitTorrent are false positives;
+   `log_flows = true` shows which connections they are, for as long as you
+   need it.
+5. `mode = "drop"`; run `update` and restart the daemon.
+6. Last, and only if you need it, `peer_behavior`. `mode` applies to both
+   heuristics, so to watch it on its own, go back to observe mode for a
+   while. `by peer behavior` in `status` and `clients_flagged` in the
+   [stats file](#privacy) say what it would have dropped and how often it
+   flagged a client; raise `peer_threshold` until the false positives are
+   gone, then drop again.
+
 ## Automatic updates
 
 The units in [`systemd/`](systemd) are installed in the quick start:
@@ -574,7 +649,7 @@ The units in [`systemd/`](systemd) are installed in the quick start:
 |---|---|
 | `tracker-blocker-update.timer` | Runs `tracker-blocker update --quiet` once a day. |
 | `tracker-blocker-restore.service` | Loads the saved rule file (and the names file next to it) at boot, because iptables rules do not survive a reboot. |
-| `tracker-blocker-analyze.service` | Runs the [flow analysis](#flow-analysis) daemon. Not enabled in the quick start. |
+| `tracker-blocker-analyze.service` | Runs the [flow analysis](#flow-analysis) daemon. Not enabled in the quick start: once the flow analysis is configured, `sudo systemctl enable --now tracker-blocker-analyze.service`, and restart it after every edit of `[flow_analysis]`. |
 
 All three read the [configuration file](#configuration), so the whitelist,
 the additional measures and the flow analysis are set there. For the other options, for example
@@ -588,7 +663,8 @@ ExecStart=/usr/local/bin/tracker-blocker update --quiet -i /etc/torrent-tracker-
 ```
 
 Failed runs show up in `systemctl --failed` and
-`journalctl -u tracker-blocker-update.service`.
+`journalctl -u tracker-blocker-update.service`; the daemon logs to
+`journalctl -u tracker-blocker-analyze.service`.
 
 Without systemd, use root's crontab instead:
 
@@ -718,6 +794,7 @@ src/torrent_tracker_blocker/
     ├── settings.py  its settings and mark bits
     ├── netlink.py   NFQUEUE client over raw netlink
     ├── classify.py  packet parsing and the verdict on a flow
+    ├── peers.py     the peer_behavior heuristic
     ├── state.py     the bounded table of flows
     └── daemon.py    the loop, signals and the stats file
 systemd/          units for daily updates, restoring rules at boot and the flow analysis
