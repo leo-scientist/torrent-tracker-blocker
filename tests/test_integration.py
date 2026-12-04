@@ -10,6 +10,7 @@ import struct
 import subprocess
 from collections.abc import Iterator
 from itertools import product
+from pathlib import Path
 
 import pytest
 
@@ -208,15 +209,22 @@ HOST_PREFIX_LENGTH = {4: 32, 6: 128}
 SIGNATURES = [
     '-m string --hex-string "|13426974546f7272656e742070726f746f636f6c|" --algo kmp --to 128',
     '-p udp -m string --string "d1:ad2:id20:" --algo kmp --to 64',
+    '-p udp -m string --string "1:rd2:id20:" --algo kmp --to 85',
     '-p udp -m string --hex-string "|000004172710198000000000|" --algo kmp --to 64',
     '-p tcp -m string --string "info_hash=" --algo kmp --to 512',
 ]
+SIGNATURES_TAG = '-m comment --comment "tracker-blocker:signatures"'
+CONNECTION_LIMIT_TAG = '-m comment --comment "tracker-blocker:connection_limit"'
 SIGNATURE_CHAINS = {Scope.OFF: [], Scope.FORWARD: ["forward"], Scope.ALL: ["input", "output", "forward"]}
 CONNECTION_LIMIT_CHAINS = {Scope.OFF: [], Scope.FORWARD: ["forward"], Scope.ALL: ["output", "forward"]}
 
 HANDSHAKE = b"\x13BitTorrent protocol" + bytes(48)
 UTP_HEADER = bytes(20)
 DHT_QUERY = b"d1:ad2:id20:abcdefghij0123456789e1:q4:ping1:t2:aa1:y1:qe"
+DATA = Path(__file__).parent / "data"
+# The deepest DHT response of the captures: over IPv6 it ends exactly where the search does.
+DHT_RESPONSE = (DATA / "dht-response-libtorrent-ipv6.bin").read_bytes()
+DNS_QUERY = (DATA / "dns-query.bin").read_bytes()
 TRACKER_CONNECT = bytes.fromhex("0000041727101980" + "00000000" + "12345678")
 ANNOUNCE = b"GET /announce?info_hash=%124Vx%9A&peer_id=-TR4000-000000000000&port=51413 HTTP/1.1\r\n\r\n"
 
@@ -280,11 +288,11 @@ def expected_chain(ip_version: int, builtin: str, rules: list[TrackerRule], meas
     ]
 
     if builtin in SIGNATURE_CHAINS[measures.signatures]:
-        lines += [f"-A {chain} {signature} -j DROP" for signature in SIGNATURES]
+        lines += [f"-A {chain} {signature} {SIGNATURES_TAG} -j DROP" for signature in SIGNATURES]
     if builtin in CONNECTION_LIMIT_CHAINS[measures.connection_limit]:
         lines.append(
             f"-A {chain} -m conntrack --ctstate NEW -m connlimit --connlimit-above {measures.max_connections}"
-            f" --connlimit-mask {HOST_PREFIX_LENGTH[ip_version]} --connlimit-saddr -j DROP"
+            f" --connlimit-mask {HOST_PREFIX_LENGTH[ip_version]} --connlimit-saddr {CONNECTION_LIMIT_TAG} -j DROP"
         )
 
     return lines
@@ -348,6 +356,7 @@ def test_signatures_drop_every_kind_of_bittorrent_packet(ipv6_route: None, ip_ve
     apply_rules(PREFIX, RULES, Measures(signatures=Scope.ALL))
 
     assert udp_is_dropped(ip_version, DHT_QUERY)
+    assert udp_is_dropped(ip_version, DHT_RESPONSE)
     assert udp_is_dropped(ip_version, TRACKER_CONNECT)
     assert udp_is_dropped(ip_version, UTP_HEADER + HANDSHAKE)
     assert tcp_is_dropped(ip_version, HANDSHAKE)
@@ -355,7 +364,7 @@ def test_signatures_drop_every_kind_of_bittorrent_packet(ipv6_route: None, ip_ve
 
     output = chain_statuses(PREFIX)[1 if ip_version == 4 else 4]
     assert (output.ip_version, output.name) == (ip_version, f"{PREFIX}-output")
-    assert output.signature_drops == 5
+    assert output.signature_drops == 6
     assert output.dropped_packets == 0
 
 
@@ -364,11 +373,12 @@ def test_signatures_let_other_traffic_through(ipv6_route: None, ip_version: int)
     apply_rules(PREFIX, RULES, Measures(signatures=Scope.ALL))
 
     assert not udp_is_dropped(ip_version, b"\x00" * 16)
-    assert not udp_is_dropped(ip_version, b"d1:rd2:id20:abcdefghij0123456789e1:t2:aa1:y1:re")
+    assert not udp_is_dropped(ip_version, DNS_QUERY, port=53)
     assert not tcp_is_dropped(ip_version, b"GET /index.html HTTP/1.1\r\nHost: example.com\r\n\r\n")
     assert not tcp_is_dropped(ip_version, bytes(64))
-    # Only the start of a packet is searched: this is not what a DHT query looks like.
+    # Only the start of a packet is searched: these are not what DHT messages look like.
     assert not udp_is_dropped(ip_version, b"x" * 100 + DHT_QUERY)
+    assert not udp_is_dropped(ip_version, b"x" * 100 + DHT_RESPONSE)
     assert chain_statuses(PREFIX)[1 if ip_version == 4 else 4].signature_drops == 0
 
 

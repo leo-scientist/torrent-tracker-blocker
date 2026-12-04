@@ -35,6 +35,9 @@ SIGNATURE_MATCHES = (
     '-m string --hex-string "|13|BitTorrent protocol" --algo kmp --to 128',
     # DHT query.
     '-p udp -m string --string "d1:ad2:id20:" --algo kmp --to 64',
+    # DHT response. libtorrent puts the BEP 42 "ip" key in front of it, which moves it 26 bytes into
+    # an IPv6 payload: 40 + 8 + 26 + 11 = 85.
+    '-p udp -m string --string "1:rd2:id20:" --algo kmp --to 85',
     # Connection request to a UDP tracker: the magic number of the protocol and the "connect" action.
     '-p udp -m string --hex-string "|000004172710198000000000|" --algo kmp --to 64',
     # Announce to an HTTP tracker, wherever the parameter stands in the URL.
@@ -43,6 +46,11 @@ SIGNATURE_MATCHES = (
 # Only connections that are being opened are counted against the limit and dropped: the ones
 # that are already established keep working. The limit is per source address.
 CONNECTION_LIMIT_MATCH = "-m conntrack --ctstate NEW -m connlimit --connlimit-above {limit} --connlimit-saddr"
+# Every measure rule carries a comment that names its measure, which is how status tells the
+# measures apart: iptables rewrites the matches themselves when it lists them. Only our own
+# chains are searched for it, so the tag needs no chain prefix.
+SIGNATURES_TAG = "tracker-blocker:signatures"
+CONNECTION_LIMIT_TAG = "tracker-blocker:connection_limit"
 # The chains of the host itself that a measure covers when its scope is not limited to forwarded
 # traffic. Connections are limited where they are opened from, so not in INPUT: a limit there
 # would cap how many clients a server on this host can have.
@@ -119,15 +127,19 @@ def _measure_chains(prefix: str, scope: Scope, host_builtins: Sequence[str]) -> 
     return [chain_name(prefix, builtin) for builtin in builtins]
 
 
+def _measure_drop(chain: str, match: str, tag: str) -> str:
+    return f'-A {chain} {match} -m comment --comment "{tag}" -j DROP'
+
+
 def _measure_commands(prefix: str, measures: Measures) -> list[str]:
     commands = [
-        f"-A {chain} {match} -j DROP"
+        _measure_drop(chain, match, SIGNATURES_TAG)
         for chain in _measure_chains(prefix, measures.signatures, SIGNATURE_HOST_CHAINS)
         for match in SIGNATURE_MATCHES
     ]
     limit = CONNECTION_LIMIT_MATCH.format(limit=measures.max_connections)
     commands += [
-        f"-A {chain} {limit} -j DROP"
+        _measure_drop(chain, limit, CONNECTION_LIMIT_TAG)
         for chain in _measure_chains(prefix, measures.connection_limit, CONNECTION_LIMIT_HOST_CHAINS)
     ]
 
@@ -185,6 +197,10 @@ def _dropped_packets(rules: Iterable[Sequence[str]]) -> int:
     return sum(int(tokens[tokens.index("-c") + 1]) for tokens in rules)
 
 
+def _tag(tokens: Sequence[str]) -> str | None:
+    return tokens[tokens.index("--comment") + 1] if "--comment" in tokens else None
+
+
 def parse_status(verbose_rules: str, prefix: str, ip_version: int) -> list[ChainStatus]:
     """Describe our installed chains from the output of ``iptables -v -S``."""
     lines = [shlex.split(line) for line in verbose_rules.splitlines()]
@@ -195,10 +211,9 @@ def parse_status(verbose_rules: str, prefix: str, ip_version: int) -> list[Chain
             continue
 
         drops = [tokens for tokens in lines if tokens[:2] == ["-A", chain] and tokens[-1] == "DROP"]
-        # The measures are told apart by the iptables module that their rules use.
-        signatures = [tokens for tokens in drops if "string" in tokens]
-        limits = [tokens for tokens in drops if "connlimit" in tokens]
-        trackers = [tokens for tokens in drops if tokens not in signatures and tokens not in limits]
+        signatures = [tokens for tokens in drops if _tag(tokens) == SIGNATURES_TAG]
+        limits = [tokens for tokens in drops if _tag(tokens) == CONNECTION_LIMIT_TAG]
+        trackers = [tokens for tokens in drops if _tag(tokens) is None]
         statuses.append(
             ChainStatus(
                 ip_version=ip_version,

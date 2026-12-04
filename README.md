@@ -68,8 +68,9 @@ Read these before relying on the tool:
 - `ip6tables` for IPv6. If it is not installed, or the kernel has no IPv6
   support, only IPv4 trackers are blocked and `update` says so in a warning.
 - For the [additional measures](#additional-measures), the `string`,
-  `connlimit` and `conntrack` matches of iptables, which stock distribution
-  kernels provide. If one is missing, `update` fails and changes nothing.
+  `connlimit`, `conntrack` and `comment` matches of iptables, which stock
+  distribution kernels provide. If one is missing, `update` fails and
+  changes nothing.
 
 On distributions that use nftables, `iptables` is the `iptables-nft` front
 end: the rules are stored in nftables (`table ip filter` and
@@ -286,7 +287,7 @@ too, so they are off until you enable them.
 
 | Measure | What it drops | What it costs |
 |---|---|---|
-| `signatures` | Unencrypted BitTorrent packets, wherever they go: peer handshakes (TCP and uTP), DHT queries, connection requests to UDP trackers and announces to HTTP trackers. | The start of every packet is searched, which takes CPU time on a busy gateway. Another program's packet that happens to begin with the same bytes is dropped as well. Encrypted peer connections and HTTPS trackers are not seen. |
+| `signatures` | Unencrypted BitTorrent packets, wherever they go: peer handshakes (TCP and uTP), DHT queries and responses, connection requests to UDP trackers and announces to HTTP trackers. | The start of every packet is searched, which takes CPU time on a busy gateway. Another program's packet that happens to begin with the same bytes is dropped as well. Encrypted peer connections and HTTPS trackers are not seen. |
 | `connection_limit` | New connections of an address that already has more than `max_connections` open, counting every protocol together. | It slows torrents down instead of blocking them, and it slows down everything else that opens many connections at once: several devices behind one address, download managers, crawlers. |
 
 Each measure has a `scope`:
@@ -307,7 +308,9 @@ Details worth knowing:
 - Traffic between the host and its own addresses is exempt from every measure.
 - The measures cover IPv4 and IPv6 alike.
 - `status` shows what each measure dropped, which helps to see whether it
-  earns its cost before and after you enable it.
+  earns its cost before and after you enable it. It recognises the rules of a
+  measure by their comment, `tracker-blocker:signatures` or
+  `tracker-blocker:connection_limit`, which `iptables -S` shows as well.
 
 On the command line: `--signatures SCOPE`, `--connection-limit SCOPE` and
 `--max-connections N`, accepted by `update` and `apply`.

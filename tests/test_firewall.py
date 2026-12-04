@@ -312,19 +312,24 @@ CONNECTION_LIMIT_CHAINS = {
 SIGNATURES = [
     '-m string --hex-string "|13|BitTorrent protocol" --algo kmp --to 128',
     '-p udp -m string --string "d1:ad2:id20:" --algo kmp --to 64',
+    '-p udp -m string --string "1:rd2:id20:" --algo kmp --to 85',
     '-p udp -m string --hex-string "|000004172710198000000000|" --algo kmp --to 64',
     '-p tcp -m string --string "info_hash=" --algo kmp --to 512',
 ]
 
 
 def signature_commands(scope: Scope) -> list[str]:
-    return [f"-A {chain} {signature} -j DROP" for chain in SIGNATURE_CHAINS[scope] for signature in SIGNATURES]
+    return [
+        f'-A {chain} {signature} -m comment --comment "tracker-blocker:signatures" -j DROP'
+        for chain in SIGNATURE_CHAINS[scope]
+        for signature in SIGNATURES
+    ]
 
 
 def connection_limit_commands(scope: Scope, max_connections: int) -> list[str]:
     return [
         f"-A {chain} -m conntrack --ctstate NEW -m connlimit --connlimit-above {max_connections} --connlimit-saddr"
-        " -j DROP"
+        ' -m comment --comment "tracker-blocker:connection_limit" -j DROP'
         for chain in CONNECTION_LIMIT_CHAINS[scope]
     ]
 
@@ -344,25 +349,28 @@ def test_apply_script_with_every_measure() -> None:
 -A vpn-input -s 46.4.109.148/32 -p tcp -m tcp --sport 6969 -j DROP
 -A vpn-output -d 46.4.109.148/32 -p tcp -m tcp --dport 6969 -j DROP
 -A vpn-forward -d 46.4.109.148/32 -p tcp -m tcp --dport 6969 -j DROP
--A vpn-input -m string --hex-string "|13|BitTorrent protocol" --algo kmp --to 128 -j DROP
--A vpn-input -p udp -m string --string "d1:ad2:id20:" --algo kmp --to 64 -j DROP
--A vpn-input -p udp -m string --hex-string "|000004172710198000000000|" --algo kmp --to 64 -j DROP
--A vpn-input -p tcp -m string --string "info_hash=" --algo kmp --to 512 -j DROP
--A vpn-output -m string --hex-string "|13|BitTorrent protocol" --algo kmp --to 128 -j DROP
--A vpn-output -p udp -m string --string "d1:ad2:id20:" --algo kmp --to 64 -j DROP
--A vpn-output -p udp -m string --hex-string "|000004172710198000000000|" --algo kmp --to 64 -j DROP
--A vpn-output -p tcp -m string --string "info_hash=" --algo kmp --to 512 -j DROP
--A vpn-forward -m string --hex-string "|13|BitTorrent protocol" --algo kmp --to 128 -j DROP
--A vpn-forward -p udp -m string --string "d1:ad2:id20:" --algo kmp --to 64 -j DROP
--A vpn-forward -p udp -m string --hex-string "|000004172710198000000000|" --algo kmp --to 64 -j DROP
--A vpn-forward -p tcp -m string --string "info_hash=" --algo kmp --to 512 -j DROP
--A vpn-output -m conntrack --ctstate NEW -m connlimit --connlimit-above 150 --connlimit-saddr -j DROP
--A vpn-forward -m conntrack --ctstate NEW -m connlimit --connlimit-above 150 --connlimit-saddr -j DROP
+-A vpn-input -m string --hex-string "|13|BitTorrent protocol" --algo kmp --to 128 -m comment --comment "tracker-blocker:signatures" -j DROP
+-A vpn-input -p udp -m string --string "d1:ad2:id20:" --algo kmp --to 64 -m comment --comment "tracker-blocker:signatures" -j DROP
+-A vpn-input -p udp -m string --string "1:rd2:id20:" --algo kmp --to 85 -m comment --comment "tracker-blocker:signatures" -j DROP
+-A vpn-input -p udp -m string --hex-string "|000004172710198000000000|" --algo kmp --to 64 -m comment --comment "tracker-blocker:signatures" -j DROP
+-A vpn-input -p tcp -m string --string "info_hash=" --algo kmp --to 512 -m comment --comment "tracker-blocker:signatures" -j DROP
+-A vpn-output -m string --hex-string "|13|BitTorrent protocol" --algo kmp --to 128 -m comment --comment "tracker-blocker:signatures" -j DROP
+-A vpn-output -p udp -m string --string "d1:ad2:id20:" --algo kmp --to 64 -m comment --comment "tracker-blocker:signatures" -j DROP
+-A vpn-output -p udp -m string --string "1:rd2:id20:" --algo kmp --to 85 -m comment --comment "tracker-blocker:signatures" -j DROP
+-A vpn-output -p udp -m string --hex-string "|000004172710198000000000|" --algo kmp --to 64 -m comment --comment "tracker-blocker:signatures" -j DROP
+-A vpn-output -p tcp -m string --string "info_hash=" --algo kmp --to 512 -m comment --comment "tracker-blocker:signatures" -j DROP
+-A vpn-forward -m string --hex-string "|13|BitTorrent protocol" --algo kmp --to 128 -m comment --comment "tracker-blocker:signatures" -j DROP
+-A vpn-forward -p udp -m string --string "d1:ad2:id20:" --algo kmp --to 64 -m comment --comment "tracker-blocker:signatures" -j DROP
+-A vpn-forward -p udp -m string --string "1:rd2:id20:" --algo kmp --to 85 -m comment --comment "tracker-blocker:signatures" -j DROP
+-A vpn-forward -p udp -m string --hex-string "|000004172710198000000000|" --algo kmp --to 64 -m comment --comment "tracker-blocker:signatures" -j DROP
+-A vpn-forward -p tcp -m string --string "info_hash=" --algo kmp --to 512 -m comment --comment "tracker-blocker:signatures" -j DROP
+-A vpn-output -m conntrack --ctstate NEW -m connlimit --connlimit-above 150 --connlimit-saddr -m comment --comment "tracker-blocker:connection_limit" -j DROP
+-A vpn-forward -m conntrack --ctstate NEW -m connlimit --connlimit-above 150 --connlimit-saddr -m comment --comment "tracker-blocker:connection_limit" -j DROP
 -I INPUT 1 -j vpn-input
 -I OUTPUT 1 -j vpn-output
 -I FORWARD 1 -j vpn-forward
 COMMIT
-"""
+"""  # noqa: E501
     )
 
 
@@ -458,7 +466,8 @@ def test_parse_status_tells_the_measures_apart_in_every_combination(
     ]
 
 
-# As printed by a real iptables: the hex string is normalised and the default mask is spelled out.
+# As printed by a real iptables: the hex string is normalised, the default mask is spelled out and
+# the comment that tags each measure rule is quoted.
 VERBOSE_WITH_MEASURES = """\
 -P FORWARD ACCEPT -c 0 0
 -N vpn-forward
@@ -466,28 +475,49 @@ VERBOSE_WITH_MEASURES = """\
 -A FORWARD -c 900 54000 -j vpn-forward
 -A OUTPUT -c 30 1800 -j vpn-output
 -A vpn-forward -d 46.4.109.148/32 -p tcp -m tcp --dport 6969 -c 4 240 -j DROP
--A vpn-forward -m string --hex-string "|13426974546f7272656e742070726f746f636f6c|" --algo kmp --to 128 -c 7 868 -j DROP
--A vpn-forward -p udp -m string --string "d1:ad2:id20:" --algo kmp --to 64 -c 20 1680 -j DROP
--A vpn-forward -p udp -m string --hex-string "|000004172710198000000000|" --algo kmp --to 64 -c 3 132 -j DROP
--A vpn-forward -p tcp -m string --string "info_hash=" --algo kmp --to 512 -c 0 0 -j DROP
--A vpn-forward -m conntrack --ctstate NEW -m connlimit --connlimit-above 200 --connlimit-mask 32 --connlimit-saddr -c 11 660 -j DROP
+-A vpn-forward -m string --hex-string "|13426974546f7272656e742070726f746f636f6c|" --algo kmp --to 128 -m comment --comment "tracker-blocker:signatures" -c 7 868 -j DROP
+-A vpn-forward -p udp -m string --string "d1:ad2:id20:" --algo kmp --to 64 -m comment --comment "tracker-blocker:signatures" -c 20 1680 -j DROP
+-A vpn-forward -p udp -m string --string "1:rd2:id20:" --algo kmp --to 85 -m comment --comment "tracker-blocker:signatures" -c 9 1350 -j DROP
+-A vpn-forward -p udp -m string --hex-string "|000004172710198000000000|" --algo kmp --to 64 -m comment --comment "tracker-blocker:signatures" -c 3 132 -j DROP
+-A vpn-forward -p tcp -m string --string "info_hash=" --algo kmp --to 512 -m comment --comment "tracker-blocker:signatures" -c 0 0 -j DROP
+-A vpn-forward -m conntrack --ctstate NEW -m connlimit --connlimit-above 200 --connlimit-mask 32 --connlimit-saddr -m comment --comment "tracker-blocker:connection_limit" -c 11 660 -j DROP
 -A vpn-output -m addrtype --dst-type LOCAL -c 2 120 -j RETURN
 -A vpn-output -d 46.4.109.148/32 -p tcp -m tcp --dport 6969 -c 1 60 -j DROP
 """  # noqa: E501
 
 
-def test_parse_status_counts_what_each_measure_dropped() -> None:
-    assert parse_status(VERBOSE_WITH_MEASURES, "vpn", 4) == [
-        ChainStatus(4, "vpn-output", rules=1, dropped_packets=1, is_active=True),
+# The tag does not depend on the chain prefix, not even when the prefix is the default one.
+@pytest.mark.parametrize("prefix", ["vpn", "tracker-blocker"])
+def test_parse_status_counts_what_each_measure_dropped(prefix: str) -> None:
+    verbose_rules = VERBOSE_WITH_MEASURES.replace("vpn-", f"{prefix}-")
+
+    assert parse_status(verbose_rules, prefix, 4) == [
+        ChainStatus(4, f"{prefix}-output", rules=1, dropped_packets=1, is_active=True),
         ChainStatus(
             4,
-            "vpn-forward",
+            f"{prefix}-forward",
             rules=1,
             dropped_packets=4,
             is_active=True,
-            signature_drops=30,
+            signature_drops=39,
             connection_limit_drops=11,
         ),
+    ]
+
+
+def test_parse_status_tells_the_measures_apart_by_their_tag() -> None:
+    # Only the tag counts, not the module a rule uses: here each measure wears the tag of the other.
+    verbose_rules = """\
+-N vpn-forward
+-A FORWARD -c 0 0 -j vpn-forward
+-A vpn-forward -m string --string "x" --algo kmp --to 64 -m comment --comment "tracker-blocker:connection_limit" -c 2 120 -j DROP
+-A vpn-forward -m connlimit --connlimit-above 3 -m comment --comment "tracker-blocker:signatures" -c 5 300 -j DROP
+"""  # noqa: E501
+
+    assert parse_status(verbose_rules, "vpn", 4) == [
+        ChainStatus(
+            4, "vpn-forward", rules=0, dropped_packets=0, is_active=True, signature_drops=5, connection_limit_drops=2
+        )
     ]
 
 
