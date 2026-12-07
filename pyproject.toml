@@ -1,6 +1,6 @@
 [project]
 name = "torrent-tracker-blocker"
-version = "0.1.0"
+version = "0.2.0"
 description = "Block BitTorrent trackers and, optionally, other BitTorrent traffic with iptables"
 readme = "README.md"
 license = "MIT"

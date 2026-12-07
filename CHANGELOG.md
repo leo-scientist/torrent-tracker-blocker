@@ -5,6 +5,8 @@ versions follow [Semantic Versioning](https://semver.org/). The version is in `p
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-07
+
 ### Added
 
 - The `signatures` measure also drops DHT responses, including libtorrent's, which put the BEP 42 `ip` key in front
@@ -71,5 +73,6 @@ First release.
 - `--merge` keeps the previous rules and adds the new ones.
 - systemd units for the daily update and for restoring the rules at boot.
 
-[Unreleased]: https://github.com/leo-scientist/torrent-tracker-blocker/compare/0.1.0...HEAD
+[Unreleased]: https://github.com/leo-scientist/torrent-tracker-blocker/compare/0.2.0...HEAD
+[0.2.0]: https://github.com/leo-scientist/torrent-tracker-blocker/compare/0.1.0...0.2.0
 [0.1.0]: https://github.com/leo-scientist/torrent-tracker-blocker/releases/tag/0.1.0
