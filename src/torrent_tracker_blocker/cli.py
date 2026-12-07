@@ -219,16 +219,14 @@ def _add_refresh_arguments(parser: argparse.ArgumentParser, default_output: Path
     )
 
 
-def _build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
-        prog="tracker-blocker",
-        description="Block BitTorrent trackers and, optionally, other BitTorrent traffic with iptables",
-    )
-    commands = parser.add_subparsers(dest="command", required=True)
-
+def _common_parser() -> argparse.ArgumentParser:
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("-q", "--quiet", action="store_true", help="only print errors")
 
+    return common
+
+
+def _chain_parser() -> argparse.ArgumentParser:
     chain = argparse.ArgumentParser(add_help=False)
     chain.add_argument(
         "-c",
@@ -237,6 +235,10 @@ def _build_parser() -> argparse.ArgumentParser:
         help=f"prefix of the iptables chains (default: {DEFAULT_CHAIN})",
     )
 
+    return chain
+
+
+def _private_parser() -> argparse.ArgumentParser:
     private = argparse.ArgumentParser(add_help=False)
     private.add_argument(
         "--allow-private",
@@ -245,6 +247,10 @@ def _build_parser() -> argparse.ArgumentParser:
         "from local files; never from downloaded lists",
     )
 
+    return private
+
+
+def _config_parser() -> argparse.ArgumentParser:
     config = argparse.ArgumentParser(add_help=False)
     config.add_argument(
         "--config",
@@ -253,6 +259,10 @@ def _build_parser() -> argparse.ArgumentParser:
         help=f"TOML file with the whitelist and the optional measures (default: {DEFAULT_CONFIG}, if it exists)",
     )
 
+    return config
+
+
+def _measures_parser() -> argparse.ArgumentParser:
     measures = argparse.ArgumentParser(add_help=False)
     measures.add_argument(
         "--signatures",
@@ -290,6 +300,16 @@ def _build_parser() -> argparse.ArgumentParser:
         "the rule file: forwarded ones or all, those opened by this host included; overrides the configuration "
         "file",
     )
+
+    return measures
+
+
+def _add_commands(commands: "argparse._SubParsersAction[argparse.ArgumentParser]") -> None:
+    common = _common_parser()
+    chain = _chain_parser()
+    private = _private_parser()
+    config = _config_parser()
+    measures = _measures_parser()
 
     update = commands.add_parser(
         "update",
@@ -330,6 +350,14 @@ def _build_parser() -> argparse.ArgumentParser:
         "[flow_analysis] section of the configuration file queue",
     )
     analyze.set_defaults(handler=_analyze)
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="tracker-blocker",
+        description="Block BitTorrent trackers and, optionally, other BitTorrent traffic with iptables",
+    )
+    _add_commands(parser.add_subparsers(dest="command", required=True))
 
     return parser
 
