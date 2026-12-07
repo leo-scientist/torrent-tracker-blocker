@@ -1,0 +1,37 @@
+name: Bug report
+description: Something does not work as the documentation says.
+body:
+  - type: markdown
+    attributes:
+      value: |
+        A security problem? Do not file it here; see SECURITY.md.
+        Leave out real client addresses and captures of other people's traffic.
+  - type: input
+    id: version
+    attributes:
+      label: tracker-blocker version
+      description: Output of `/opt/torrent-tracker-blocker/bin/pip show torrent-tracker-blocker`, or the commit you installed from.
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: Distribution, kernel and iptables
+      description: For example `Debian 13, uname -r, iptables --version` (which shows the nf_tables or legacy backend).
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps
+      description: The commands you ran, in order, and the configuration file if you have one.
+      render: shell
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected and what happened
+      description: Include the exit code, any message on stderr, and the output of `sudo tracker-blocker status`.
+    validations:
+      required: true
